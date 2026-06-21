@@ -1396,7 +1396,7 @@ fn read_netblocks_from_file(
 // ---------------------------------------------------------------------------
 
 fn main() -> Result<(), Box<dyn Error>> {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
