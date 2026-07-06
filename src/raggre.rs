@@ -3,6 +3,7 @@ use std::error::Error;
 use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::process::ExitCode;
 use std::str::FromStr;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -58,17 +59,37 @@ struct Cli {
     #[arg(short = 'm', long = "max-length", value_name = "N")]
     max_length: Option<u8>,
 
-    /// Subtract netblocks listed in FILE from the result
+    /// Subtract netblocks listed in FILE from the result. The file is always
+    /// parsed in plain line mode (one address, netblock, or range per line),
+    /// regardless of --csv-* or --delimiter/--fields.
     #[arg(long, value_name = "FILE")]
     exclude: Option<String>,
 
-    /// Keep only netblocks that overlap with those in FILE
+    /// Like --exclude, but FILE is parsed as CSV using the active
+    /// --csv-field-number/--csv-field-name options (one of them is required)
+    #[arg(long, value_name = "FILE")]
+    exclude_csv: Option<String>,
+
+    /// Keep only netblocks that overlap with those in FILE. The file is always
+    /// parsed in plain line mode (one address, netblock, or range per line),
+    /// regardless of --csv-* or --delimiter/--fields.
     #[arg(long, value_name = "FILE")]
     intersect: Option<String>,
 
-    /// Compare two files and show differences (requires exactly two input files)
+    /// Like --intersect, but FILE is parsed as CSV using the active
+    /// --csv-field-number/--csv-field-name options (one of them is required)
+    #[arg(long, value_name = "FILE")]
+    intersect_csv: Option<String>,
+
+    /// Compare two files and show differences (requires exactly two input
+    /// files). Exit status is 1 when differences are found, 0 otherwise.
     #[arg(long)]
     diff: bool,
+
+    /// Like --diff, but netblocks are aggregated before comparison, so lists
+    /// with identical coverage but different granularity compare as equal
+    #[arg(long)]
+    diff_aggregated: bool,
 
     /// Print aggregation statistics to stderr
     #[arg(long)]
@@ -84,7 +105,9 @@ struct Cli {
     /// by --delimiter. Negative numbers count from the end of the line (-1 = last).
     /// Each extracted field is tried as an IP address or netblock.
     /// Must be used together with --delimiter.
-    #[arg(short = 'f', long, value_name = "FIELDS")]
+    /// A multi-field spec that begins with a negative number (e.g. "-1,2")
+    /// must be passed in the --fields=SPEC form.
+    #[arg(short = 'f', long, value_name = "FIELDS", allow_negative_numbers = true)]
     fields: Option<String>,
 
     /// Read input as CSV and extract the field at this 1-based column number.
@@ -99,7 +122,15 @@ struct Cli {
     #[arg(long, value_name = "NAME")]
     csv_field_name: Option<String>,
 
-    /// Input file(s) to process (two files required for --diff)
+    /// Allow CSV rows whose field count differs from the first row
+    /// (csv "flexible" mode). Requires --csv-field-number or --csv-field-name.
+    #[arg(long)]
+    flexible_csv: bool,
+
+    /// Input file(s) to process; all files are read and merged, and standard
+    /// input is read when no files are given. Files that cannot be read are
+    /// reported to stderr and skipped (exit status 1). --diff requires
+    /// exactly two files.
     #[arg(value_name = "FILE")]
     input: Vec<String>,
 }
@@ -169,6 +200,20 @@ impl fmt::Display for NetblockParseError {
 }
 
 impl Error for NetblockParseError {}
+
+/// Strictly parse a prefix length: ASCII digits only (no sign, no leading
+/// zeros except "0" itself), and the value must not exceed `max`.
+/// Rejects forms like "+24" and "024" that u8::from_str would accept.
+fn parse_prefix_strict(s: &str, max: u8) -> Option<u8> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    let prefix = s.parse::<u8>().ok()?;
+    if prefix <= max { Some(prefix) } else { None }
+}
 
 // ---------------------------------------------------------------------------
 // NetblockV4
@@ -304,16 +349,13 @@ impl FromStr for NetblockV4 {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Some((ip_str, prefix_str)) = s.split_once('/') {
             let ip = Ipv4Addr::from_str(ip_str).map_err(|_| NetblockParseError)?;
-            let prefix = prefix_str.parse::<u8>().map_err(|_| NetblockParseError)?;
-
-            if prefix <= 32 {
-                return Ok(Self { network: ip, prefix_len: prefix });
-            }
-        } else {
-            // No /prefix => assume /32
-            if let Ok(ip) = Ipv4Addr::from_str(s) {
-                return Ok(Self { network: ip, prefix_len: 32 });
-            }
+            // Strict prefix parsing: rejects "+24", "024", and values > 32
+            let prefix = parse_prefix_strict(prefix_str, 32).ok_or(NetblockParseError)?;
+            return Ok(Self { network: ip, prefix_len: prefix });
+        }
+        // No /prefix => assume /32
+        if let Ok(ip) = Ipv4Addr::from_str(s) {
+            return Ok(Self { network: ip, prefix_len: 32 });
         }
         Err(NetblockParseError)
     }
@@ -505,15 +547,13 @@ impl FromStr for NetblockV6 {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Some((ip_str, prefix_str)) = s.split_once('/') {
             let ip = Ipv6Addr::from_str(ip_str).map_err(|_| NetblockParseError)?;
-            let prefix = prefix_str.parse::<u8>().map_err(|_| NetblockParseError)?;
-            if prefix <= 128 {
-                return Ok(Self { network: ip, prefix_len: prefix });
-            }
-        } else {
-            // No prefix => assume /128
-            if let Ok(ip) = Ipv6Addr::from_str(s) {
-                return Ok(Self { network: ip, prefix_len: 128 });
-            }
+            // Strict prefix parsing: rejects "+64", "064", and values > 128
+            let prefix = parse_prefix_strict(prefix_str, 128).ok_or(NetblockParseError)?;
+            return Ok(Self { network: ip, prefix_len: prefix });
+        }
+        // No prefix => assume /128
+        if let Ok(ip) = Ipv6Addr::from_str(s) {
+            return Ok(Self { network: ip, prefix_len: 128 });
         }
         Err(NetblockParseError)
     }
@@ -578,7 +618,8 @@ fn parse_range_v6(s: &str) -> Option<(u128, u128)> {
 
 /// Sort and remove contained (duplicate/subset) netblocks without merging
 /// siblings.  Used by --diff so that individual prefixes are compared as-is
-/// rather than being collapsed into larger blocks first.
+/// rather than being collapsed into larger blocks first (--diff-aggregated
+/// aggregates the lists with aggregate_netblocks instead).
 fn normalize_netblocks<T: Aggregateable>(mut netblocks: Vec<T>) -> Vec<T> {
     if netblocks.len() <= 1 {
         return netblocks;
@@ -708,10 +749,17 @@ fn intersect_sets<T: Aggregateable>(a: &[T], b: &[T]) -> Vec<T> {
     aggregate_netblocks(result)
 }
 
-/// Compare two sorted, aggregated lists and write differences to `out`.
+/// Compare two sorted, deduplicated lists and write differences to `out`.
 /// Lines only in `old` are prefixed with "- ", lines only in `new` with "+ ".
 /// Each emitted netblock is rendered using `fmt`.
-fn diff_sorted<T: Aggregateable>(old: &[T], new: &[T], fmt: OutputFormat, out: &mut impl Write) {
+/// Returns the number of differences written.
+fn diff_sorted<T: Aggregateable>(
+    old: &[T],
+    new: &[T],
+    fmt: OutputFormat,
+    out: &mut impl Write,
+) -> usize {
+    let mut diffs = 0;
     let mut i = 0;
     let mut j = 0;
     while i < old.len() && j < new.len() {
@@ -720,23 +768,28 @@ fn diff_sorted<T: Aggregateable>(old: &[T], new: &[T], fmt: OutputFormat, out: &
             j += 1;
         } else if old[i] < new[j] {
             let _ = writeln!(out, "- {}", format_block(&old[i], fmt));
+            diffs += 1;
             i += 1;
         } else {
             let _ = writeln!(out, "+ {}", format_block(&new[j], fmt));
+            diffs += 1;
             j += 1;
         }
     }
     while i < old.len() {
         let _ = writeln!(out, "- {}", format_block(&old[i], fmt));
+        diffs += 1;
         i += 1;
     }
     while j < new.len() {
         let _ = writeln!(out, "+ {}", format_block(&new[j], fmt));
+        diffs += 1;
         j += 1;
     }
+    diffs
 }
 
-/// Compare two sorted, aggregated lists and collect the differences.
+/// Compare two sorted, deduplicated lists and collect the differences.
 /// Returns (removed, added): netblocks only in `old`, and only in `new`.
 fn diff_collect<T: Aggregateable>(old: &[T], new: &[T]) -> (Vec<T>, Vec<T>) {
     let mut removed = Vec::new();
@@ -824,9 +877,9 @@ fn format_blocks<T: Aggregateable>(blocks: &[T], fmt: OutputFormat) -> Vec<Strin
     out
 }
 
-/// Write aggregated netblocks to `out` in the selected format.
-fn write_netblocks<T: Aggregateable>(blocks: &[T], fmt: OutputFormat, out: &mut impl Write) {
-    for line in format_blocks(blocks, fmt) {
+/// Write pre-rendered output lines to `out`.
+fn write_lines(lines: &[String], out: &mut impl Write) {
+    for line in lines {
         let _ = writeln!(out, "{}", line);
     }
 }
@@ -918,6 +971,8 @@ fn json_document(members: &[String]) -> String {
 }
 
 /// Build the per-family stats sub-object (input/aggregated/addresses).
+/// "aggregated" is the number of emitted result entries and always matches
+/// the results arrays (with --output-range this counts merged ranges).
 /// Address counts are emitted as strings because IPv6 totals exceed the range
 /// of a JSON-safe integer.
 fn json_family_stats(key: &str, input: usize, aggregated: usize, addresses: &str) -> String {
@@ -1019,8 +1074,8 @@ fn extract_field<'a>(parts: &[&'a str], field: i32) -> Option<&'a str> {
     let index = if field > 0 {
         (field - 1) as usize
     } else {
-        // Negative: count from end (-1 = last element)
-        let abs_field = (-field) as usize;
+        // Negative: count from end (-1 = last element).
+        let abs_field = field.unsigned_abs() as usize;
         if abs_field > parts.len() {
             return None;
         }
@@ -1043,6 +1098,7 @@ enum CsvOptions {
 
 /// Read netblocks from a CSV source using the `csv` crate.
 /// Extracts the specified column from each row and feeds it through `process_line`.
+/// `flexible` allows rows whose field count differs from the first row.
 fn read_netblocks_csv(
     reader: Box<dyn io::Read>,
     csv_opts: &CsvOptions,
@@ -1051,21 +1107,17 @@ fn read_netblocks_csv(
     accept_v4: bool,
     accept_v6: bool,
     max_length: Option<u8>,
+    flexible: bool,
 ) -> Result<ParseResult, Box<dyn Error>> {
-    let mut result = ParseResult {
-        v4: Vec::new(),
-        v6: Vec::new(),
-        total_lines: 0,
-        invalid_lines: 0,
-        utf8_invalid_lines: 0,
-    };
+    let mut result = ParseResult::new();
 
     let col_index: usize;
 
     match csv_opts {
         CsvOptions::ByNumber(idx) => {
             col_index = *idx;
-            let mut rdr = csv::ReaderBuilder::new().has_headers(false).from_reader(reader);
+            let mut rdr =
+                csv::ReaderBuilder::new().has_headers(false).flexible(flexible).from_reader(reader);
 
             for row_result in rdr.records() {
                 let record = match row_result {
@@ -1106,7 +1158,8 @@ fn read_netblocks_csv(
             }
         }
         CsvOptions::ByName(name) => {
-            let mut rdr = csv::ReaderBuilder::new().has_headers(true).from_reader(reader);
+            let mut rdr =
+                csv::ReaderBuilder::new().has_headers(true).flexible(flexible).from_reader(reader);
 
             // Find the column index from the header row
             let headers = rdr.headers()?.clone();
@@ -1175,8 +1228,10 @@ fn read_netblocks_csv_from_file(
     accept_v4: bool,
     accept_v6: bool,
     max_length: Option<u8>,
+    flexible: bool,
 ) -> Result<ParseResult, Box<dyn Error>> {
-    let file = std::fs::File::open(path)?;
+    // Include the file name in open and read errors for a readable message
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {}", path, e))?;
     read_netblocks_csv(
         Box::new(file),
         csv_opts,
@@ -1185,7 +1240,9 @@ fn read_netblocks_csv_from_file(
         accept_v4,
         accept_v6,
         max_length,
+        flexible,
     )
+    .map_err(|e| format!("{}: {}", path, e).into())
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,11 +1253,36 @@ fn read_netblocks_csv_from_file(
 struct ParseResult {
     v4: Vec<NetblockV4>,
     v6: Vec<NetblockV6>,
+    /// Non-empty lines / CSV records that were processed (lines skipped for
+    /// invalid UTF-8 or CSV parse errors are not included)
     total_lines: usize,
     invalid_lines: usize,
-    /// Lines skipped because they contained invalid UTF-8
-    /// (only counted when --delimiter/--fields are active)
+    /// Lines or CSV records skipped because they contained invalid UTF-8
+    /// (counted in all input modes)
     utf8_invalid_lines: usize,
+}
+
+impl ParseResult {
+    /// Empty result with all counters at zero.
+    fn new() -> Self {
+        Self {
+            v4: Vec::new(),
+            v6: Vec::new(),
+            total_lines: 0,
+            invalid_lines: 0,
+            utf8_invalid_lines: 0,
+        }
+    }
+
+    /// Fold another input source's results into this one
+    /// (used when multiple input files are given).
+    fn merge(&mut self, other: ParseResult) {
+        self.v4.extend(other.v4);
+        self.v6.extend(other.v6);
+        self.total_lines += other.total_lines;
+        self.invalid_lines += other.invalid_lines;
+        self.utf8_invalid_lines += other.utf8_invalid_lines;
+    }
 }
 
 /// Apply --max-length clamping to a vector of IPv4 netblocks.
@@ -1275,13 +1357,7 @@ fn read_netblocks(
     max_length: Option<u8>,
     field_opts: Option<&FieldOptions>,
 ) -> Result<ParseResult, Box<dyn Error>> {
-    let mut result = ParseResult {
-        v4: Vec::new(),
-        v6: Vec::new(),
-        total_lines: 0,
-        invalid_lines: 0,
-        utf8_invalid_lines: 0,
-    };
+    let mut result = ParseResult::new();
     let mut buf = Vec::new();
 
     // Read lines as raw bytes to handle non-UTF8 content
@@ -1302,6 +1378,10 @@ fn read_netblocks(
                     continue;
                 }
             };
+            // Note: the whole line is trimmed before splitting, so when the
+            // delimiter itself is whitespace, leading/trailing delimiter
+            // characters are removed and field numbering differs from cut(1),
+            // which would see empty fields at the start/end of the line.
             let line = line_str.trim();
             if line.is_empty() {
                 continue;
@@ -1335,28 +1415,32 @@ fn read_netblocks(
                 result.invalid_lines += 1;
             }
         } else {
-            // Original mode: no delimiter/fields, tolerates invalid UTF-8
+            // Original mode: no delimiter/fields
 
-            // Try to convert to string, skip if invalid UTF-8
-            if let Ok(line_str) = std::str::from_utf8(&buf) {
-                let line = line_str.trim();
-                if !line.is_empty() {
-                    result.total_lines += 1;
-                    let parsed = process_line(
-                        line,
-                        input_range,
-                        ignore_invalid,
-                        accept_v4,
-                        accept_v6,
-                        &mut result.v4,
-                        &mut result.v6,
-                    );
-                    if !parsed {
-                        result.invalid_lines += 1;
+            match std::str::from_utf8(&buf) {
+                Ok(line_str) => {
+                    let line = line_str.trim();
+                    if !line.is_empty() {
+                        result.total_lines += 1;
+                        let parsed = process_line(
+                            line,
+                            input_range,
+                            ignore_invalid,
+                            accept_v4,
+                            accept_v6,
+                            &mut result.v4,
+                            &mut result.v6,
+                        );
+                        if !parsed {
+                            result.invalid_lines += 1;
+                        }
                     }
                 }
+                Err(_) => {
+                    // Invalid UTF-8: skip the line but count it
+                    result.utf8_invalid_lines += 1;
+                }
             }
-            // If invalid UTF-8, just continue to the next line
         }
     }
 
@@ -1379,7 +1463,9 @@ fn read_netblocks_from_file(
     max_length: Option<u8>,
     field_opts: Option<&FieldOptions>,
 ) -> Result<ParseResult, Box<dyn Error>> {
-    let mut reader = io::BufReader::new(std::fs::File::open(path)?);
+    // Include the file name in open and read errors for a readable message
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {}", path, e))?;
+    let mut reader = io::BufReader::new(file);
     read_netblocks(
         &mut reader,
         input_range,
@@ -1389,31 +1475,98 @@ fn read_netblocks_from_file(
         max_length,
         field_opts,
     )
+    .map_err(|e| format!("{}: {}", path, e).into())
 }
 
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
-fn main() -> Result<(), Box<dyn Error>> {
+/// Exit code for diff mode: 0 when the inputs are identical, 1 when
+/// differences were found.
+fn diff_exit_code(diff_count: usize) -> ExitCode {
+    if diff_count > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS }
+}
+
+/// Exit code for normal mode: FAILURE when any input file could not be read
+/// (the remaining files are still processed), SUCCESS otherwise.
+fn input_exit_code(failed_files: usize) -> ExitCode {
+    if failed_files > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+/// Read one input file with the active parsing options (CSV or line mode).
+fn read_input_file(
+    cli: &Cli,
+    path: &str,
+    csv_opts: Option<&CsvOptions>,
+    field_opts: Option<&FieldOptions>,
+) -> Result<ParseResult, Box<dyn Error>> {
+    if let Some(copts) = csv_opts {
+        read_netblocks_csv_from_file(
+            path,
+            copts,
+            cli.input_range,
+            cli.ignore_invalid,
+            cli.accept_v4(),
+            cli.accept_v6(),
+            cli.max_length,
+            cli.flexible_csv,
+        )
+    } else {
+        read_netblocks_from_file(
+            path,
+            cli.input_range,
+            cli.ignore_invalid,
+            cli.accept_v4(),
+            cli.accept_v6(),
+            cli.max_length,
+            field_opts,
+        )
+    }
+}
+
+fn main() -> ExitCode {
     #[cfg(all(unix, not(miri)))]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
+    match run() {
+        Ok(code) => code,
+        // Errors are printed via Display for readable messages
+        // (returning them from main would print the Debug representation).
+        Err(e) => {
+            eprintln!("error: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<ExitCode, Box<dyn Error>> {
     let cli = Cli::parse();
 
+    // --diff-aggregated implies diff mode
+    let diff_mode = cli.diff || cli.diff_aggregated;
+
     // Validate flag combinations
-    if cli.diff && (cli.exclude.is_some() || cli.intersect.is_some()) {
-        eprintln!("error: --diff cannot be combined with --exclude or --intersect");
+    if diff_mode
+        && (cli.exclude.is_some()
+            || cli.exclude_csv.is_some()
+            || cli.intersect.is_some()
+            || cli.intersect_csv.is_some())
+    {
+        eprintln!(
+            "error: --diff/--diff-aggregated cannot be combined with \
+             --exclude/--exclude-csv/--intersect/--intersect-csv"
+        );
         std::process::exit(1);
     }
-    if cli.diff && cli.input.len() != 2 {
-        eprintln!("error: --diff requires exactly two input files");
+    if diff_mode && cli.input.len() != 2 {
+        eprintln!("error: --diff/--diff-aggregated requires exactly two input files");
         std::process::exit(1);
     }
-    if cli.diff && cli.output_range {
-        eprintln!("error: --diff cannot be combined with --output-range");
+    if diff_mode && cli.output_range {
+        eprintln!("error: --diff/--diff-aggregated cannot be combined with --output-range");
         std::process::exit(1);
     }
 
@@ -1445,6 +1598,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     if has_csv && has_delim {
         eprintln!(
             "error: --csv-field-number/--csv-field-name cannot be combined with --delimiter/--fields"
+        );
+        std::process::exit(1);
+    }
+
+    // Validate --flexible-csv requires CSV mode
+    if cli.flexible_csv && !has_csv {
+        eprintln!("error: --flexible-csv requires --csv-field-number or --csv-field-name");
+        std::process::exit(1);
+    }
+
+    // Validate --exclude-csv/--intersect-csv require CSV mode
+    if (cli.exclude_csv.is_some() || cli.intersect_csv.is_some()) && !has_csv {
+        eprintln!(
+            "error: --exclude-csv/--intersect-csv require --csv-field-number or --csv-field-name"
         );
         std::process::exit(1);
     }
@@ -1503,54 +1670,28 @@ fn main() -> Result<(), Box<dyn Error>> {
     // -----------------------------------------------------------------------
     // Diff mode — compare two files
     // -----------------------------------------------------------------------
-    if cli.diff {
-        let old = if let Some(ref copts) = csv_opts {
-            read_netblocks_csv_from_file(
-                &cli.input[0],
-                copts,
-                cli.input_range,
-                cli.ignore_invalid,
-                accept_v4,
-                accept_v6,
-                cli.max_length,
-            )?
-        } else {
-            read_netblocks_from_file(
-                &cli.input[0],
-                cli.input_range,
-                cli.ignore_invalid,
-                accept_v4,
-                accept_v6,
-                cli.max_length,
-                field_opts.as_ref(),
-            )?
-        };
-        let new = if let Some(ref copts) = csv_opts {
-            read_netblocks_csv_from_file(
-                &cli.input[1],
-                copts,
-                cli.input_range,
-                cli.ignore_invalid,
-                accept_v4,
-                accept_v6,
-                cli.max_length,
-            )?
-        } else {
-            read_netblocks_from_file(
-                &cli.input[1],
-                cli.input_range,
-                cli.ignore_invalid,
-                accept_v4,
-                accept_v6,
-                cli.max_length,
-                field_opts.as_ref(),
-            )?
-        };
+    if diff_mode {
+        let old = read_input_file(&cli, &cli.input[0], csv_opts.as_ref(), field_opts.as_ref())?;
+        let new = read_input_file(&cli, &cli.input[1], csv_opts.as_ref(), field_opts.as_ref())?;
 
-        let old_v4 = normalize_netblocks(old.v4);
-        let new_v4 = normalize_netblocks(new.v4);
-        let old_v6 = normalize_netblocks(old.v6);
-        let new_v6 = normalize_netblocks(new.v6);
+        // --diff compares prefixes as-is (contained duplicates removed);
+        // --diff-aggregated merges siblings first so lists with identical
+        // coverage but different granularity compare as equal.
+        let (old_v4, new_v4, old_v6, new_v6) = if cli.diff_aggregated {
+            (
+                aggregate_netblocks(old.v4),
+                aggregate_netblocks(new.v4),
+                aggregate_netblocks(old.v6),
+                aggregate_netblocks(new.v6),
+            )
+        } else {
+            (
+                normalize_netblocks(old.v4),
+                normalize_netblocks(new.v4),
+                normalize_netblocks(old.v6),
+                normalize_netblocks(new.v6),
+            )
+        };
 
         let mut stdout = io::stdout().lock();
 
@@ -1558,6 +1699,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             // JSON diff: removed/added per family, with optional per-file stats.
             let (rem4, add4) = diff_collect(&old_v4, &new_v4);
             let (rem6, add6) = diff_collect(&old_v6, &new_v6);
+            let diff_count = rem4.len() + add4.len() + rem6.len() + add6.len();
 
             let mut members = vec![
                 json_array_member("removed4", &format_blocks(&rem4, out_fmt), 1),
@@ -1591,14 +1733,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
 
             let _ = write!(stdout, "{}", json_document(&members));
-            return Ok(());
+            return Ok(diff_exit_code(diff_count));
         }
 
+        let mut diff_count = 0;
         if accept_v4 {
-            diff_sorted(&old_v4, &new_v4, out_fmt, &mut stdout);
+            diff_count += diff_sorted(&old_v4, &new_v4, out_fmt, &mut stdout);
         }
         if accept_v6 {
-            diff_sorted(&old_v6, &new_v6, out_fmt, &mut stdout);
+            diff_count += diff_sorted(&old_v6, &new_v6, out_fmt, &mut stdout);
         }
 
         if cli.stats {
@@ -1625,44 +1768,55 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
         }
 
-        return Ok(());
+        return Ok(diff_exit_code(diff_count));
     }
 
     // -----------------------------------------------------------------------
     // Normal mode — aggregate (with optional exclude / intersect)
     // -----------------------------------------------------------------------
 
-    // Create the reader based on input arg
-    let parsed = if let Some(ref copts) = csv_opts {
-        let input: Box<dyn io::Read> = if let Some(file) = cli.input.first() {
-            Box::new(std::fs::File::open(file)?)
+    // Number of input files that could not be read; they are reported to
+    // stderr but do not abort processing of the remaining files
+    let mut failed_files = 0usize;
+
+    // Read all input files (or stdin when none are given) and merge them
+    let parsed = if cli.input.is_empty() {
+        if let Some(ref copts) = csv_opts {
+            read_netblocks_csv(
+                Box::new(io::stdin()),
+                copts,
+                cli.input_range,
+                cli.ignore_invalid,
+                accept_v4,
+                accept_v6,
+                cli.max_length,
+                cli.flexible_csv,
+            )?
         } else {
-            Box::new(io::stdin())
-        };
-        read_netblocks_csv(
-            input,
-            copts,
-            cli.input_range,
-            cli.ignore_invalid,
-            accept_v4,
-            accept_v6,
-            cli.max_length,
-        )?
+            let mut reader = io::BufReader::new(io::stdin());
+            read_netblocks(
+                &mut reader,
+                cli.input_range,
+                cli.ignore_invalid,
+                accept_v4,
+                accept_v6,
+                cli.max_length,
+                field_opts.as_ref(),
+            )?
+        }
     } else {
-        let mut input: Box<dyn BufRead> = if let Some(file) = cli.input.first() {
-            Box::new(io::BufReader::new(std::fs::File::open(file)?))
-        } else {
-            Box::new(io::BufReader::new(io::stdin()))
-        };
-        read_netblocks(
-            &mut input,
-            cli.input_range,
-            cli.ignore_invalid,
-            accept_v4,
-            accept_v6,
-            cli.max_length,
-            field_opts.as_ref(),
-        )?
+        let mut acc = ParseResult::new();
+        for path in &cli.input {
+            match read_input_file(&cli, path, csv_opts.as_ref(), field_opts.as_ref()) {
+                Ok(parsed) => acc.merge(parsed),
+                // Report the failing file but keep processing the rest
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    failed_files += 1;
+                }
+            }
+        }
+        acc
     };
 
     let v4_before = parsed.v4.len();
@@ -1671,10 +1825,29 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut result_v4 = aggregate_netblocks(parsed.v4);
     let mut result_v6 = aggregate_netblocks(parsed.v6);
 
-    // Apply --exclude if specified
-    if let Some(ref excl_path) = cli.exclude {
-        let excl = if let Some(ref copts) = csv_opts {
-            read_netblocks_csv_from_file(
+    // Apply --exclude / --exclude-csv if specified.
+    // --exclude is always parsed in plain line mode; --exclude-csv uses the
+    // active --csv-field-number/--csv-field-name options.
+    if cli.exclude.is_some() || cli.exclude_csv.is_some() {
+        let mut excl_v4 = Vec::new();
+        let mut excl_v6 = Vec::new();
+        if let Some(ref excl_path) = cli.exclude {
+            let excl = read_netblocks_from_file(
+                excl_path,
+                cli.input_range,
+                cli.ignore_invalid,
+                accept_v4,
+                accept_v6,
+                cli.max_length,
+                None,
+            )?;
+            excl_v4.extend(excl.v4);
+            excl_v6.extend(excl.v6);
+        }
+        if let Some(ref excl_path) = cli.exclude_csv {
+            // Validated earlier: CSV options are present when --exclude-csv is given
+            let copts = csv_opts.as_ref().expect("--exclude-csv requires CSV options");
+            let excl = read_netblocks_csv_from_file(
                 excl_path,
                 copts,
                 cli.input_range,
@@ -1682,20 +1855,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 accept_v4,
                 accept_v6,
                 cli.max_length,
-            )?
-        } else {
-            read_netblocks_from_file(
-                excl_path,
-                cli.input_range,
-                cli.ignore_invalid,
-                accept_v4,
-                accept_v6,
-                cli.max_length,
-                field_opts.as_ref(),
-            )?
-        };
-        let excl_v4 = aggregate_netblocks(excl.v4);
-        let excl_v6 = aggregate_netblocks(excl.v6);
+                cli.flexible_csv,
+            )?;
+            excl_v4.extend(excl.v4);
+            excl_v6.extend(excl.v6);
+        }
+        let excl_v4 = aggregate_netblocks(excl_v4);
+        let excl_v6 = aggregate_netblocks(excl_v6);
 
         if accept_v4 && !excl_v4.is_empty() {
             result_v4 = subtract_set(result_v4, &excl_v4);
@@ -1705,10 +1871,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // Apply --intersect if specified
-    if let Some(ref isect_path) = cli.intersect {
-        let isect = if let Some(ref copts) = csv_opts {
-            read_netblocks_csv_from_file(
+    // Apply --intersect / --intersect-csv if specified.
+    // --intersect is always parsed in plain line mode; --intersect-csv uses
+    // the active --csv-field-number/--csv-field-name options.
+    if cli.intersect.is_some() || cli.intersect_csv.is_some() {
+        let mut isect_v4 = Vec::new();
+        let mut isect_v6 = Vec::new();
+        if let Some(ref isect_path) = cli.intersect {
+            let isect = read_netblocks_from_file(
+                isect_path,
+                cli.input_range,
+                cli.ignore_invalid,
+                accept_v4,
+                accept_v6,
+                cli.max_length,
+                None,
+            )?;
+            isect_v4.extend(isect.v4);
+            isect_v6.extend(isect.v6);
+        }
+        if let Some(ref isect_path) = cli.intersect_csv {
+            // Validated earlier: CSV options are present when --intersect-csv is given
+            let copts = csv_opts.as_ref().expect("--intersect-csv requires CSV options");
+            let isect = read_netblocks_csv_from_file(
                 isect_path,
                 copts,
                 cli.input_range,
@@ -1716,20 +1901,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 accept_v4,
                 accept_v6,
                 cli.max_length,
-            )?
-        } else {
-            read_netblocks_from_file(
-                isect_path,
-                cli.input_range,
-                cli.ignore_invalid,
-                accept_v4,
-                accept_v6,
-                cli.max_length,
-                field_opts.as_ref(),
-            )?
-        };
-        let isect_v4 = aggregate_netblocks(isect.v4);
-        let isect_v6 = aggregate_netblocks(isect.v6);
+                cli.flexible_csv,
+            )?;
+            isect_v4.extend(isect.v4);
+            isect_v6.extend(isect.v6);
+        }
+        let isect_v4 = aggregate_netblocks(isect_v4);
+        let isect_v6 = aggregate_netblocks(isect_v6);
 
         if accept_v4 {
             result_v4 = intersect_sets(&result_v4, &isect_v4);
@@ -1739,18 +1917,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    // Render output lines once so the emitted results and the "aggregated"
+    // stats report the same entry counts (with --output-range, contiguous
+    // CIDRs merge into fewer range entries than there are netblocks).
+    let out4 = if accept_v4 { format_blocks(&result_v4, out_fmt) } else { Vec::new() };
+    let out6 = if accept_v6 { format_blocks(&result_v6, out_fmt) } else { Vec::new() };
+
     // Output aggregated netblocks to stdout
     let mut stdout = io::stdout().lock();
 
     if cli.json {
         // JSON: results4 / results6 arrays, plus an optional separate stats object.
-        let results4 = if accept_v4 { format_blocks(&result_v4, out_fmt) } else { Vec::new() };
-        let results6 = if accept_v6 { format_blocks(&result_v6, out_fmt) } else { Vec::new() };
-
-        let mut members = vec![
-            json_array_member("results4", &results4, 1),
-            json_array_member("results6", &results6, 1),
-        ];
+        let mut members =
+            vec![json_array_member("results4", &out4, 1), json_array_member("results6", &out6, 1)];
 
         if cli.stats {
             let mut stats_inner = vec![
@@ -1762,7 +1941,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 stats_inner.push(json_family_stats(
                     "ipv4",
                     v4_before,
-                    result_v4.len(),
+                    out4.len(),
                     &total_addresses_string(&result_v4),
                 ));
             }
@@ -1770,7 +1949,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 stats_inner.push(json_family_stats(
                     "ipv6",
                     v6_before,
-                    result_v6.len(),
+                    out6.len(),
                     &total_addresses_string(&result_v6),
                 ));
             }
@@ -1778,15 +1957,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
 
         let _ = write!(stdout, "{}", json_document(&members));
-        return Ok(());
+        return Ok(input_exit_code(failed_files));
     }
 
-    if accept_v4 {
-        write_netblocks(&result_v4, out_fmt, &mut stdout);
-    }
-    if accept_v6 {
-        write_netblocks(&result_v6, out_fmt, &mut stdout);
-    }
+    write_lines(&out4, &mut stdout);
+    write_lines(&out6, &mut stdout);
 
     // Print statistics to stderr if requested
     if cli.stats {
@@ -1801,7 +1976,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 stderr,
                 "IPv4: {} -> {} aggregated ({} addresses)",
                 v4_before,
-                result_v4.len(),
+                out4.len(),
                 total_addresses_string(&result_v4)
             );
         }
@@ -1810,11 +1985,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 stderr,
                 "IPv6: {} -> {} aggregated ({} addresses)",
                 v6_before,
-                result_v6.len(),
+                out6.len(),
                 total_addresses_string(&result_v6)
             );
         }
     }
 
-    Ok(())
+    Ok(input_exit_code(failed_files))
 }
