@@ -1458,6 +1458,7 @@ fn read_netblocks_csv_from_file(
 // ---------------------------------------------------------------------------
 
 /// Collected parse results from reading an input source.
+#[derive(Debug)]
 struct ParseResult {
     v4: Vec<NetblockV4>,
     v6: Vec<NetblockV6>,
@@ -2251,3 +2252,6 @@ fn run_aggregate(
 
     Ok(input_exit_code(failed_files))
 }
+
+#[cfg(test)]
+mod tests;
