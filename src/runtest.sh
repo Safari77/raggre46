@@ -120,6 +120,14 @@ run
 _RESULT=$(printf '10.0.0.0/32\n10.0.0.1/32\n' | raggre -4 -m 31)
 [ "${_RESULT}" = "10.0.0.0/31" ] || fail "--max-length /31 aggregate: got '${_RESULT}'"
 
+# --ignore-invalid with /0 netblocks
+run
+_RESULT=$(printf '10.20.30.0/0\n5.4.4.4/32\n' | raggre -4 --ignore-invalid)
+[ "${_RESULT}" = "5.4.4.4/32" ] || fail "--ignore-invalid -4 and invalid /0: got '${_RESULT}'"
+
+run
+_RESULT=$(printf '2009::42/0\n2020::68/127\n' | raggre -6 --ignore-invalid)
+[ "${_RESULT}" = "2020::68/127" ] || fail "--ignore-invalid -6 and invalid /0: got '${_RESULT}'"
 # ---------------------------------------------------------------------------
 # --exclude
 # ---------------------------------------------------------------------------

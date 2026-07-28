@@ -323,7 +323,7 @@ impl NetblockV4 {
     #[inline]
     fn is_canonical(&self) -> bool {
         if self.prefix_len == 0 {
-            return true;
+            return u32::from(self.network) == 0;
         }
         let shift = 32 - self.prefix_len;
         let bits = u32::from(self.network);
@@ -550,7 +550,7 @@ impl NetblockV6 {
     #[inline]
     fn is_canonical(&self) -> bool {
         if self.prefix_len == 0 {
-            return true;
+            return u128::from(self.network) == 0;
         }
         let shift = 128 - self.prefix_len;
         let bits = u128::from(self.network);
