@@ -301,6 +301,14 @@ run
 _RESULT=$(printf '10.0.0.0/24\n' | cat - /dev/urandom | head -c 4096 | raggre -4 -d : -f 1 --stats 2>&1 >/dev/null)
 echo "${_RESULT}" | grep -q 'UTF-8 errors:' || fail "--stats missing UTF-8 errors count with delimiter mode"
 
+# BOM test
+_RESULT=$(printf '\xef\xbb\xbf5.1.2.0/24\n' | raggre -4)
+[ "${_RESULT}" = "5.1.2.0/24" ] || fail "UTF-8 BOM not processed"
+
+# BOM test, CSV
+_RESULT=$(printf '\xef\xbb\xbfa,b,5.5.5.5/32,9.50.2.0/24\n' | raggre -4 --csv-field-number 3)
+[ "${_RESULT}" = "5.5.5.5/32" ] || fail "UTF-8 BOM/CSV not processed"
+
 # --delimiter without --fields should fail
 run
 raggre -4 -d : < /dev/null 2>/dev/null && fail "-d without -f should fail"

@@ -1,7 +1,7 @@
 use clap::Parser;
 use std::error::Error;
 use std::fmt;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -1334,6 +1334,31 @@ enum CsvOptions {
     ByName(String),
 }
 
+/// Wrap `reader` so a leading UTF-8 BOM (U+FEFF, EF BB BF) is consumed before
+/// the CSV parser sees it (the csv crate does not strip it itself). Streams
+/// without a BOM, or shorter than 3 bytes, are passed through byte-for-byte.
+fn strip_bom_reader(mut reader: Box<dyn io::Read>) -> Box<dyn io::Read> {
+    let mut head_bytes = [0u8; 3];
+    let mut n = 0;
+    // Read up to the 3 BOM bytes; the stream may legitimately be shorter.
+    while n < head_bytes.len() {
+        match reader.read(&mut head_bytes[n..]) {
+            Ok(0) => break, // end of stream
+            Ok(m) => n += m,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // Keep the bytes read so far; a real I/O error resurfaces when
+            // the parser continues reading the chained reader.
+            Err(_) => break,
+        }
+    }
+    let head = if n == 3 && head_bytes == [0xEF, 0xBB, 0xBF] {
+        Vec::new() // BOM recognized: drop all three bytes
+    } else {
+        head_bytes[..n].to_vec()
+    };
+    Box::new(io::Cursor::new(head).chain(reader))
+}
+
 /// Read netblocks from a CSV source using the `csv` crate.
 /// Extracts the specified column from each row and feeds it through `process_line`.
 /// `flexible` allows rows whose field count differs from the first row.
@@ -1347,6 +1372,10 @@ fn read_netblocks_csv(
     flexible: bool,
 ) -> Result<ParseResult, Box<dyn Error>> {
     let mut result = ParseResult::new();
+
+    // Strip a leading UTF-8 BOM so the first header name (--csv-field-name)
+    // and the first row's first field are not misparsed.
+    let reader = strip_bom_reader(reader);
 
     match csv_opts {
         CsvOptions::ByNumber(idx) => {
@@ -1590,6 +1619,13 @@ fn read_netblocks(
 ) -> Result<ParseResult, Box<dyn Error>> {
     let mut result = ParseResult::new();
     let mut buf = Vec::new();
+
+    // Strip a leading UTF-8 BOM (U+FEFF, EF BB BF) so the first line is not
+    // misparsed.
+    {
+        let bom_len = if reader.fill_buf()?.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+        reader.consume(bom_len);
+    }
 
     // Read lines as raw bytes to handle non-UTF8 content
     loop {
