@@ -71,6 +71,7 @@ struct Cli {
 
     /// Emit results as JSON: IPv4 in "results4", IPv6 in "results6". With
     /// --stats, statistics are placed in a separate "stats" object.
+    /// --diff includes removed4/added4/removed6/added6.
     #[arg(long)]
     json: bool,
 
