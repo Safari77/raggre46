@@ -1211,7 +1211,11 @@ struct FieldOptions {
 /// Accepts:
 ///   - A single UTF-8 character (e.g. ":" or "→")
 ///   - UXXXX or U+XXXX hex notation (e.g. "U003A" or "U+003A" for ':')
+///     Exactly four hex digits are required; shorter or longer forms such as
+///     "U41" or "U+00000041" are rejected.
 ///     Rejects CESU-8 surrogate code points (U+D800..U+DFFF).
+///   - Newline (U+000A) is rejected in both notations: input is split into
+///     lines before the delimiter is applied, so it could never match.
 fn parse_delimiter(s: &str) -> Result<char, String> {
     // Try U+XXXX or UXXXX format
     let hex_str = if let Some(stripped) = s.strip_prefix("U+") {
@@ -1226,6 +1230,14 @@ fn parse_delimiter(s: &str) -> Result<char, String> {
         if hex.is_empty() {
             return Err("empty code point after 'U' prefix".to_string());
         }
+        // U+XXXX means exactly four hex digits: reject "U41"-style shortcuts
+        // instead of silently interpreting them as U+0041.
+        if hex.len() != 4 {
+            return Err(format!(
+                "Unicode escape must be exactly four hex digits (U+XXXX or UXXXX): {}",
+                s
+            ));
+        }
         // from_str_radix would accept a leading sign, which is not a code point
         if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(format!("invalid Unicode escape: {}", s));
@@ -1236,8 +1248,13 @@ fn parse_delimiter(s: &str) -> Result<char, String> {
         if (0xD800..=0xDFFF).contains(&code_point) {
             return Err(format!("CESU-8 surrogate code point U+{:04X} is not allowed", code_point));
         }
-        char::from_u32(code_point)
-            .ok_or_else(|| format!("invalid Unicode code point: U+{:04X}", code_point))
+        let ch = char::from_u32(code_point)
+            .ok_or_else(|| format!("invalid Unicode code point: U+{:04X}", code_point))?;
+        // Newline can never match: the input is split into lines first.
+        if ch == '\n' {
+            return Err("newline (U+000A) cannot be used as a delimiter".to_string());
+        }
+        Ok(ch)
     } else {
         // Must be exactly one Unicode scalar value (one grapheme cluster of one code point)
         let graphemes: Vec<&str> = s.graphemes(true).collect();
@@ -1256,6 +1273,10 @@ fn parse_delimiter(s: &str) -> Result<char, String> {
                  {:?} is a multi-code-point grapheme cluster",
                 graphemes[0]
             ));
+        }
+        // Same guard for a literal newline passed on the command line.
+        if ch == '\n' {
+            return Err("newline cannot be used as a delimiter".to_string());
         }
         Ok(ch)
     }

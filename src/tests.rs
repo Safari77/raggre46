@@ -1151,9 +1151,6 @@ fn parse_delimiter_single_characters() {
 fn parse_delimiter_hex_escapes() {
     assert_eq!(parse_delimiter("U+003A"), Ok(':'));
     assert_eq!(parse_delimiter("U003A"), Ok(':'));
-    assert_eq!(parse_delimiter("U+3A"), Ok(':'));
-    assert_eq!(parse_delimiter("UFF"), Ok('ÿ'));
-    assert_eq!(parse_delimiter("U+1F600"), Ok('\u{1F600}'));
 }
 
 #[test]
