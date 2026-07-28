@@ -1823,6 +1823,13 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     // found", so validation errors use EXIT_DIFF_ERROR there.
     let err_code = if diff_mode { EXIT_DIFF_ERROR } else { EXIT_ERROR };
 
+    // Validate --diff and --diff-aggregated are not combined: --diff compares
+    // prefixes as-is while --diff-aggregated merges them first, so accepting
+    // both would silently pick one behavior.
+    if cli.diff && cli.diff_aggregated {
+        fail(err_code, "--diff and --diff-aggregated cannot be used together");
+    }
+
     // Validate flag combinations
     if diff_mode
         && (cli.exclude.is_some()
