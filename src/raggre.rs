@@ -123,7 +123,7 @@ struct Cli {
     #[arg(long)]
     diff_aggregated: bool,
 
-    /// Print aggregation statistics to stderr
+    /// Print aggregation statistics to stderr, and with --json stats go into the JSON document (stdout)
     #[arg(long)]
     stats: bool,
 
@@ -137,8 +137,6 @@ struct Cli {
     /// by --delimiter. Negative numbers count from the end of the line (-1 = last).
     /// Each extracted field is tried as an IP address or netblock.
     /// Must be used together with --delimiter.
-    /// A multi-field spec that begins with a negative number (e.g. "-1,2")
-    /// must be passed in the --fields=SPEC form.
     #[arg(short = 'f', long, value_name = "FIELDS", allow_negative_numbers = true)]
     fields: Option<String>,
 

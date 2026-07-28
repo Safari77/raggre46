@@ -351,10 +351,15 @@ run
 _RESULT=$(printf '192.168.1.0/24,garbage\n' | raggre -4 --csv-field-number 1)
 [ "${_RESULT}" = "192.168.1.0/24" ] || fail "--csv-field-number 1: got '${_RESULT}'"
 
-# last column
+# third column
 run
 _RESULT=$(printf 'a,b,10.0.0.0/24\n' | raggre -4 --csv-field-number 3)
-[ "${_RESULT}" = "10.0.0.0/24" ] || fail "--csv-field-number 3 (last col): got '${_RESULT}'"
+[ "${_RESULT}" = "10.0.0.0/24" ] || fail "--csv-field-number 3: got '${_RESULT}'"
+
+# last field
+run
+_RESULT=$(printf 'a,2.2.2.2/32,10.0.0.0/24\n' | raggre -4 -f -1 --delimiter ',')
+[ "${_RESULT}" = "10.0.0.0/24" ] || fail "--fields -1 (last col): got '${_RESULT}'"
 
 # quoted fields containing commas
 run
