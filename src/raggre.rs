@@ -1620,12 +1620,9 @@ fn read_netblocks(
     let mut result = ParseResult::new();
     let mut buf = Vec::new();
 
-    // Strip a leading UTF-8 BOM (U+FEFF, EF BB BF) so the first line is not
-    // misparsed.
-    {
-        let bom_len = if reader.fill_buf()?.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
-        reader.consume(bom_len);
-    }
+    // UTF-8 BOM (U+FEFF) that some input files start with.
+    const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+    let mut first_line = true;
 
     // Read lines as raw bytes to handle non-UTF8 content
     loop {
@@ -1633,6 +1630,13 @@ fn read_netblocks(
         let bytes_read = reader.read_until(b'\n', &mut buf)?;
         if bytes_read == 0 {
             break; // End of input
+        }
+
+        if first_line {
+            first_line = false;
+            if buf.starts_with(&BOM) {
+                buf.drain(..BOM.len());
+            }
         }
 
         if let Some(fopts) = field_opts {
