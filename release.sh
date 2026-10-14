@@ -1,2 +1,2 @@
 #!/bin/sh
-cargo clippy && cargo build --release && cargo release patch --no-publish --execute
+cargo test --release && cargo clippy && cargo build --release && cargo release patch --no-publish --execute
