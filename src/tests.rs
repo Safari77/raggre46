@@ -28,6 +28,16 @@ fn n6(s: &str) -> NetblockV6 {
     NetblockV6::new(nb.network, nb.prefix_len)
 }
 
+/// Parse an IPv4 netblock without masking host bits (raw `FromStr`).
+fn raw4(s: &str) -> NetblockV4 {
+    s.parse().unwrap_or_else(|_| panic!("bad raw IPv4 netblock in test: {}", s))
+}
+
+/// Parse an IPv6 netblock without masking host bits (raw `FromStr`).
+fn raw6(s: &str) -> NetblockV6 {
+    s.parse().unwrap_or_else(|_| panic!("bad raw IPv6 netblock in test: {}", s))
+}
+
 /// Build a canonicalised IPv4 netblock list.
 fn l4(items: &[&str]) -> Vec<NetblockV4> {
     items.iter().map(|s| n4(s)).collect()
@@ -75,6 +85,32 @@ impl Write for FailingWriter {
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// A reader that fails after emitting `prefix`, used to verify that read I/O
+/// errors are propagated rather than treated as malformed lines/rows.
+struct FailingReader {
+    prefix: Vec<u8>,
+    pos: usize,
+}
+
+impl FailingReader {
+    fn new(prefix: &[u8]) -> Self {
+        Self { prefix: prefix.to_vec(), pos: 0 }
+    }
+}
+
+impl Read for FailingReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.prefix.len() {
+            let n = buf.len().min(self.prefix.len() - self.pos);
+            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        } else {
+            Err(io::Error::other("simulated read failure"))
+        }
     }
 }
 
@@ -220,8 +256,9 @@ fn v4_is_canonical() {
     assert!(NetblockV4 { network: Ipv4Addr::new(10, 0, 0, 0), prefix_len: 24 }.is_canonical());
     assert!(!NetblockV4 { network: Ipv4Addr::new(10, 0, 0, 1), prefix_len: 24 }.is_canonical());
     assert!(NetblockV4 { network: Ipv4Addr::new(10, 0, 0, 1), prefix_len: 32 }.is_canonical());
-    // /0 is canonical only for 0.0.0.0, but the check short-circuits on /0
+    // /0 is canonical only for 0.0.0.0
     assert!(NetblockV4 { network: Ipv4Addr::new(0, 0, 0, 0), prefix_len: 0 }.is_canonical());
+    assert!(!NetblockV4 { network: Ipv4Addr::new(1, 0, 0, 0), prefix_len: 0 }.is_canonical());
 }
 
 #[test]
@@ -365,6 +402,12 @@ fn v4_from_str_rejects_bad_input() {
 }
 
 #[test]
+fn netblock_parse_error_display() {
+    let err = "not-an-ip".parse::<NetblockV4>().unwrap_err();
+    assert_eq!(err.to_string(), "invalid netblock format");
+}
+
+#[test]
 fn v4_parse_netmask_form() {
     let nb = parse_netmask_v4("10.0.0.0/255.255.255.0").unwrap();
     assert_eq!(nb.prefix_len, 24);
@@ -400,6 +443,15 @@ fn v6_new_masks_host_bits() {
     assert_eq!(NetblockV6::new(addr, 32).to_string(), "2001:db8::/32");
     assert_eq!(NetblockV6::new(addr, 0).to_string(), "::/0");
     assert_eq!(NetblockV6::new(addr, 128).to_string(), "2001:db8::1/128");
+}
+
+#[test]
+fn v6_is_canonical() {
+    assert!(raw6("2001:db8::/32").is_canonical());
+    assert!(!raw6("2001:db8::1/32").is_canonical());
+    assert!(raw6("2001:db8::1/128").is_canonical());
+    assert!(raw6("::/0").is_canonical());
+    assert!(!raw6("::1/0").is_canonical());
 }
 
 #[test]
@@ -650,6 +702,52 @@ fn normalize_does_not_merge_siblings() {
 fn normalize_still_removes_contained_blocks() {
     let input = l4(&["10.0.0.5/32", "10.0.0.0/24"]);
     assert_eq!(strs(&normalize_netblocks(input)), ["10.0.0.0/24"]);
+}
+
+#[test]
+fn non_canonical_v4_in_dedup_normalize_and_aggregate() {
+    // Single-element unmasked input must still be canonicalized
+    assert_eq!(strs(&dedup_contained(vec![raw4("10.0.0.5/24")])), ["10.0.0.0/24"]);
+    assert_eq!(strs(&normalize_netblocks(vec![raw4("10.0.0.5/24")])), ["10.0.0.0/24"]);
+    assert_eq!(strs(&aggregate_netblocks(vec![raw4("10.0.0.5/24")])), ["10.0.0.0/24"]);
+
+    // When a container has host bits set (10.0.0.5/24), raw Ord would sort it
+    // after 10.0.0.1/32, breaking containment deduplication unless canonicalized
+    // before sorting.
+    let unmasked_pair = vec![raw4("10.0.0.5/24"), raw4("10.0.0.1/32")];
+    assert_eq!(strs(&dedup_contained(unmasked_pair.clone())), ["10.0.0.0/24"]);
+    assert_eq!(strs(&normalize_netblocks(unmasked_pair.clone())), ["10.0.0.0/24"]);
+    assert_eq!(strs(&aggregate_netblocks(unmasked_pair)), ["10.0.0.0/24"]);
+
+    // Two unmasked siblings must canonicalize and merge into their parent prefix
+    let unmasked_siblings = vec![raw4("10.0.0.199/25"), raw4("10.0.0.7/25")];
+    assert_eq!(
+        strs(&normalize_netblocks(unmasked_siblings.clone())),
+        ["10.0.0.0/25", "10.0.0.128/25"]
+    );
+    assert_eq!(strs(&aggregate_netblocks(unmasked_siblings)), ["10.0.0.0/24"]);
+}
+
+#[test]
+fn non_canonical_v6_in_dedup_normalize_and_aggregate() {
+    // Single-element unmasked IPv6 input must be canonicalized
+    assert_eq!(strs(&dedup_contained(vec![raw6("2001:db8::5/32")])), ["2001:db8::/32"]);
+    assert_eq!(strs(&normalize_netblocks(vec![raw6("2001:db8::5/32")])), ["2001:db8::/32"]);
+    assert_eq!(strs(&aggregate_netblocks(vec![raw6("2001:db8::5/32")])), ["2001:db8::/32"]);
+
+    // Unmasked IPv6 container with higher host bits than its contained subnet
+    let unmasked_pair = vec![raw6("2001:db8::ffff/32"), raw6("2001:db8::1/128")];
+    assert_eq!(strs(&dedup_contained(unmasked_pair.clone())), ["2001:db8::/32"]);
+    assert_eq!(strs(&normalize_netblocks(unmasked_pair.clone())), ["2001:db8::/32"]);
+    assert_eq!(strs(&aggregate_netblocks(unmasked_pair)), ["2001:db8::/32"]);
+
+    // Unmasked IPv6 siblings must canonicalize and merge
+    let unmasked_siblings = vec![raw6("2001:db8:8000::abcd/33"), raw6("2001:db8::1234/33")];
+    assert_eq!(
+        strs(&normalize_netblocks(unmasked_siblings.clone())),
+        ["2001:db8::/33", "2001:db8:8000::/33"]
+    );
+    assert_eq!(strs(&aggregate_netblocks(unmasked_siblings)), ["2001:db8::/32"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,6 +1228,7 @@ fn json_document_is_balanced() {
     assert_eq!(doc.matches('{').count(), doc.matches('}').count());
     assert_eq!(doc.matches('[').count(), doc.matches(']').count());
     assert!(doc.ends_with("}\n"));
+    assert!(!doc.contains('\u{00a0}'), "JSON indentation must use ASCII spaces");
 }
 
 // ---------------------------------------------------------------------------
@@ -1156,11 +1255,23 @@ fn parse_delimiter_hex_escapes() {
 #[test]
 fn parse_delimiter_rejects_bad_escapes() {
     assert!(parse_delimiter("U+").is_err());
+    assert!(parse_delimiter("U+41").is_err(), "shorter than 4 hex digits");
+    assert!(parse_delimiter("U41").is_err(), "shorter than 4 hex digits");
+    assert!(parse_delimiter("U+000041").is_err(), "longer than 4 hex digits");
+    assert!(parse_delimiter("U000041").is_err(), "longer than 4 hex digits");
     assert!(parse_delimiter("U+D800").is_err(), "CESU-8 surrogate");
     assert!(parse_delimiter("U+DFFF").is_err(), "CESU-8 surrogate");
     assert!(parse_delimiter("U+110000").is_err(), "beyond the Unicode range");
     assert!(parse_delimiter("U++41").is_err(), "a sign is not a code point");
+    assert!(parse_delimiter("U+003G").is_err(), "non-hex digit in 4-char escape");
     assert!(parse_delimiter("U+ZZ").is_err());
+}
+
+#[test]
+fn parse_delimiter_rejects_newlines() {
+    assert!(parse_delimiter("\n").is_err(), "literal newline cannot be a delimiter");
+    assert!(parse_delimiter("U+000A").is_err(), "U+000A newline cannot be a delimiter");
+    assert!(parse_delimiter("U000A").is_err(), "U000A newline cannot be a delimiter");
 }
 
 #[test]
@@ -1170,6 +1281,7 @@ fn parse_delimiter_rejects_multi_character_input() {
     assert!(parse_delimiter("::").is_err());
     // One grapheme cluster, two code points
     assert!(parse_delimiter("e\u{301}").is_err());
+    assert!(parse_delimiter("\r\n").is_err());
 }
 
 #[test]
@@ -1455,6 +1567,20 @@ fn read_netblocks_handles_missing_final_newline() {
 }
 
 #[test]
+fn read_netblocks_strips_utf8_bom() {
+    let r = read_lines(b"\xEF\xBB\xBF10.0.0.0/24\n10.0.1.0/24\n", InputFormat::Cidr, None);
+    assert_eq!(r.total_lines, 2);
+    assert_eq!(r.invalid_lines, 0);
+    assert_eq!(strs(&r.v4), ["10.0.0.0/24", "10.0.1.0/24"]);
+
+    // Also in delimiter/field mode
+    let opts = FieldOptions { delimiter: ',', fields: vec![1] };
+    let r = read_lines(b"\xEF\xBB\xBF10.0.0.0/24,host\n", InputFormat::Cidr, Some(&opts));
+    assert_eq!(r.invalid_lines, 0);
+    assert_eq!(strs(&r.v4), ["10.0.0.0/24"]);
+}
+
+#[test]
 fn read_netblocks_counts_invalid_utf8_separately() {
     let r = read_lines(b"10.0.0.0/24\n\xff\xfe\n10.0.1.0/24\n", InputFormat::Cidr, None);
     assert_eq!(r.utf8_invalid_lines, 1);
@@ -1640,6 +1766,61 @@ fn csv_counts_invalid_utf8() {
     assert_eq!(r.v4.len(), 1);
 }
 
+#[test]
+fn csv_strips_utf8_bom() {
+    // First column in ByNumber mode with leading BOM
+    let r = read_csv("\u{FEFF}10.0.0.0/24,host\n", &CsvOptions::ByNumber(0), false).unwrap();
+    assert_eq!(strs(&r.v4), ["10.0.0.0/24"]);
+
+    // First column header in ByName mode with leading BOM
+    let r = read_csv(
+        "\u{FEFF}cidr,name\n10.0.0.0/24,host\n",
+        &CsvOptions::ByName("cidr".into()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(strs(&r.v4), ["10.0.0.0/24"]);
+}
+
+#[test]
+fn csv_propagates_io_errors_instead_of_looping() {
+    // Immediate I/O failure during BOM check
+    let res = read_netblocks_csv(
+        Box::new(FailingReader::new(b"")),
+        &CsvOptions::ByNumber(0),
+        InputFormat::Cidr,
+        false,
+        true,
+        true,
+        false,
+    );
+    assert!(res.is_err(), "immediate read error must be returned");
+
+    // I/O failure after the first 3 bytes (inside csv::Reader::records)
+    let res = read_netblocks_csv(
+        Box::new(FailingReader::new(b"10.0.0.0/24\n")),
+        &CsvOptions::ByNumber(0),
+        InputFormat::Cidr,
+        false,
+        true,
+        true,
+        false,
+    );
+    assert!(res.is_err(), "mid-stream read error in ByNumber mode must be returned");
+
+    // I/O failure after the header row in ByName mode
+    let res = read_netblocks_csv(
+        Box::new(FailingReader::new(b"cidr\n10.0.0.0/24\n")),
+        &CsvOptions::ByName("cidr".into()),
+        InputFormat::Cidr,
+        false,
+        true,
+        true,
+        false,
+    );
+    assert!(res.is_err(), "mid-stream read error in ByName mode must be returned");
+}
+
 // ---------------------------------------------------------------------------
 // File-level readers
 // ---------------------------------------------------------------------------
@@ -1737,6 +1918,14 @@ fn exit_status_constants() {
     assert_eq!(EXIT_ERROR, 1);
     assert_eq!(EXIT_DIFF_FOUND, 1);
     assert_eq!(EXIT_DIFF_ERROR, 2, "diff errors must be distinguishable from differences");
+}
+
+#[test]
+fn exit_code_helpers() {
+    assert_eq!(diff_exit_code(0), ExitCode::SUCCESS);
+    assert_eq!(diff_exit_code(1), ExitCode::from(EXIT_DIFF_FOUND));
+    assert_eq!(input_exit_code(0), ExitCode::SUCCESS);
+    assert_eq!(input_exit_code(2), ExitCode::from(EXIT_ERROR));
 }
 
 // ---------------------------------------------------------------------------
