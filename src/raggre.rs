@@ -206,6 +206,9 @@ enum InputFormat {
 // ---------------------------------------------------------------------------
 
 trait Aggregateable: Ord + Copy + fmt::Display {
+    /// Return a copy of this netblock with all host bits beyond `prefix_len` cleared.
+    fn canonical(self) -> Self;
+
     /// Return true if `other` is a subnet of `self`.
     fn contains(&self, other: &Self) -> bool;
 
@@ -332,6 +335,11 @@ impl NetblockV4 {
 }
 
 impl Aggregateable for NetblockV4 {
+    #[inline]
+    fn canonical(self) -> Self {
+        Self::new(self.network, self.prefix_len)
+    }
+
     /// Return true if `other` is a subnet of `self`.
     #[inline]
     fn contains(&self, other: &Self) -> bool {
@@ -559,6 +567,11 @@ impl NetblockV6 {
 }
 
 impl Aggregateable for NetblockV6 {
+    #[inline]
+    fn canonical(self) -> Self {
+        Self::new(self.network, self.prefix_len)
+    }
+
     /// True if `other` is fully contained in `self`.
     #[inline]
     fn contains(&self, other: &Self) -> bool {
@@ -749,6 +762,10 @@ fn parse_range_v6(s: &str) -> Option<(u128, u128)> {
 /// The result is sorted and pairwise disjoint, which is the precondition of
 /// `subtract_set` and `intersect_sets`.
 fn dedup_contained<T: Aggregateable>(mut netblocks: Vec<T>) -> Vec<T> {
+    for nb in &mut netblocks {
+        *nb = nb.canonical();
+    }
+
     if netblocks.len() <= 1 {
         return netblocks;
     }
@@ -780,7 +797,7 @@ fn normalize_netblocks<T: Aggregateable>(netblocks: Vec<T>) -> Vec<T> {
 /// Merge netblocks until no more merges are possible.
 fn aggregate_netblocks<T: Aggregateable>(netblocks: Vec<T>) -> Vec<T> {
     if netblocks.len() <= 1 {
-        return netblocks;
+        return dedup_contained(netblocks);
     }
 
     // First pass: sort and remove contained netblocks
@@ -1337,7 +1354,7 @@ enum CsvOptions {
 /// Wrap `reader` so a leading UTF-8 BOM (U+FEFF, EF BB BF) is consumed before
 /// the CSV parser sees it (the csv crate does not strip it itself). Streams
 /// without a BOM, or shorter than 3 bytes, are passed through byte-for-byte.
-fn strip_bom_reader(mut reader: Box<dyn io::Read>) -> Box<dyn io::Read> {
+fn strip_bom_reader(mut reader: Box<dyn io::Read>) -> io::Result<Box<dyn io::Read>> {
     let mut head_bytes = [0u8; 3];
     let mut n = 0;
     // Read up to the 3 BOM bytes; the stream may legitimately be shorter.
@@ -1346,9 +1363,7 @@ fn strip_bom_reader(mut reader: Box<dyn io::Read>) -> Box<dyn io::Read> {
             Ok(0) => break, // end of stream
             Ok(m) => n += m,
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            // Keep the bytes read so far; a real I/O error resurfaces when
-            // the parser continues reading the chained reader.
-            Err(_) => break,
+            Err(e) => return Err(e),
         }
     }
     let head = if n == 3 && head_bytes == [0xEF, 0xBB, 0xBF] {
@@ -1356,7 +1371,7 @@ fn strip_bom_reader(mut reader: Box<dyn io::Read>) -> Box<dyn io::Read> {
     } else {
         head_bytes[..n].to_vec()
     };
-    Box::new(io::Cursor::new(head).chain(reader))
+    Ok(Box::new(io::Cursor::new(head).chain(reader)))
 }
 
 /// Read netblocks from a CSV source using the `csv` crate.
@@ -1375,7 +1390,7 @@ fn read_netblocks_csv(
 
     // Strip a leading UTF-8 BOM so the first header name (--csv-field-name)
     // and the first row's first field are not misparsed.
-    let reader = strip_bom_reader(reader);
+    let reader = strip_bom_reader(reader)?;
 
     match csv_opts {
         CsvOptions::ByNumber(idx) => {
@@ -1387,11 +1402,11 @@ fn read_netblocks_csv(
                 let record = match row_result {
                     Ok(r) => r,
                     Err(e) => {
-                        // csv::Error can be a UTF-8 error or a parse error
-                        if matches!(e.kind(), csv::ErrorKind::Utf8 { .. }) {
-                            result.utf8_invalid_lines += 1;
-                        } else {
-                            result.invalid_lines += 1;
+                        // csv::Error can be an I/O error, a UTF-8 error, or a parse error
+                        match e.kind() {
+                            csv::ErrorKind::Io(_) => return Err(e.into()),
+                            csv::ErrorKind::Utf8 { .. } => result.utf8_invalid_lines += 1,
+                            _ => result.invalid_lines += 1,
                         }
                         continue;
                     }
@@ -1440,10 +1455,10 @@ fn read_netblocks_csv(
                 let record = match row_result {
                     Ok(r) => r,
                     Err(e) => {
-                        if matches!(e.kind(), csv::ErrorKind::Utf8 { .. }) {
-                            result.utf8_invalid_lines += 1;
-                        } else {
-                            result.invalid_lines += 1;
+                        match e.kind() {
+                            csv::ErrorKind::Io(_) => return Err(e.into()),
+                            csv::ErrorKind::Utf8 { .. } => result.utf8_invalid_lines += 1,
+                            _ => result.invalid_lines += 1,
                         }
                         continue;
                     }
