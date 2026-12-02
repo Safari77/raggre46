@@ -53,10 +53,61 @@ fn strs<T: Aggregateable>(blocks: &[T]) -> Vec<String> {
     blocks.iter().map(|b| b.to_string()).collect()
 }
 
+/// Number of IPv4 addresses covered by a single netblock.
+fn addr_count_v4(nb: &NetblockV4) -> u128 {
+    1u128 << (32 - nb.prefix_len)
+}
+
+/// Number of IPv6 addresses covered by a single netblock (`None` for `/0` = 2^128).
+fn addr_count_v6(nb: &NetblockV6) -> Option<u128> {
+    if nb.prefix_len == 0 { None } else { Some(1u128 << (128 - nb.prefix_len)) }
+}
+
+/// Collect minimal IPv4 prefixes covering `start..=end`.
+fn range_to_prefixes_v4(start: u32, end: u32) -> Vec<NetblockV4> {
+    PrefixesV4::new(start, end).collect()
+}
+
+/// Collect minimal IPv6 prefixes covering `start..=end`.
+fn range_to_prefixes_v6(start: u128, end: u128) -> Vec<NetblockV6> {
+    PrefixesV6::new(start, end).collect()
+}
+
+/// Subtract `excludes` from `blocks` through the production `RangeSetBlaze` pipeline.
+fn subtract_set<T: Aggregateable>(blocks: Vec<T>, excludes: &[T]) -> Vec<T> {
+    if blocks.is_empty() || excludes.is_empty() {
+        return blocks;
+    }
+    let main_set = build_range_set(blocks);
+    let excl_set = build_range_set(excludes.iter().copied());
+    sorted_ranges_to_netblocks(subtract_range_sets(main_set, excl_set).into_ranges())
+}
+
+/// Intersect `a` and `b` through the production `RangeSetBlaze` pipeline.
+fn intersect_sets<T: Aggregateable>(a: &[T], b: &[T]) -> Vec<T> {
+    let set_a = build_range_set(a.iter().copied());
+    let set_b = build_range_set(b.iter().copied());
+    sorted_ranges_to_netblocks(intersect_range_sets(set_a, set_b).into_ranges())
+}
+
+/// Return true if two CIDR blocks overlap (one contains the other).
+fn overlaps<T: Aggregateable>(a: &T, b: &T) -> bool {
+    a.contains(b) || b.contains(a)
+}
+
+/// Return true if two IPv4 blocks are mergeable siblings.
+fn are_siblings_v4(a: &NetblockV4, b: &NetblockV4) -> bool {
+    if a.prefix_len != b.prefix_len || a.prefix_len == 0 {
+        return false;
+    }
+    let shift = 32 - a.prefix_len;
+    ((u32::from(a.network) >> shift) ^ (u32::from(b.network) >> shift)) == 1
+}
+
 /// Last address of an IPv4 netblock, computed independently of `display_end`
 /// so the two implementations cross-check each other.
 fn end_v4(nb: &NetblockV4) -> u32 {
-    let count = nb.address_count().expect("IPv4 counts always fit in u128");
+    let count = addr_count_v4(nb);
     (u32::from(nb.network) as u64 + count as u64 - 1) as u32
 }
 
@@ -65,7 +116,7 @@ fn end_v4(nb: &NetblockV4) -> u32 {
 fn covered_v4(blocks: &[NetblockV4]) -> BTreeSet<u32> {
     let mut set = BTreeSet::new();
     for b in blocks {
-        let count = b.address_count().unwrap();
+        let count = addr_count_v4(b);
         assert!(count <= 256, "property-test blocks must fit inside a /24, got {}", b);
         let start = u32::from(b.network);
         for addr in start..start + count as u32 {
@@ -276,36 +327,12 @@ fn v4_contains() {
 }
 
 #[test]
-fn v4_aggregate_siblings() {
-    assert_eq!(n4("10.0.0.0/25").aggregate(&n4("10.0.0.128/25")), Some(n4("10.0.0.0/24")));
-    assert_eq!(n4("1.2.3.4/32").aggregate(&n4("1.2.3.5/32")), Some(n4("1.2.3.4/31")));
-}
-
-#[test]
-fn v4_aggregate_rejects_non_siblings() {
-    // Adjacent but not siblings: 10.0.1.0/24 pairs with 10.0.0.0/24
-    assert_eq!(n4("10.0.1.0/24").aggregate(&n4("10.0.2.0/24")), None);
-    // Different prefix lengths
-    assert_eq!(n4("10.0.0.0/24").aggregate(&n4("10.0.1.0/25")), None);
-    // Not adjacent
-    assert_eq!(n4("1.2.3.5/32").aggregate(&n4("1.2.3.6/32")), None);
-    // /0 has no sibling
-    assert_eq!(n4("0.0.0.0/0").aggregate(&n4("0.0.0.0/0")), None);
-}
-
-#[test]
-fn v4_split_halves() {
-    assert_eq!(n4("10.0.0.0/24").split_halves(), Some((n4("10.0.0.0/25"), n4("10.0.0.128/25"))));
-    assert_eq!(n4("0.0.0.0/0").split_halves(), Some((n4("0.0.0.0/1"), n4("128.0.0.0/1"))));
-    assert_eq!(n4("10.0.0.0/31").split_halves(), Some((n4("10.0.0.0/32"), n4("10.0.0.1/32"))));
-    assert_eq!(n4("10.0.0.1/32").split_halves(), None, "/32 cannot be split");
-}
-
-#[test]
-fn v4_split_halves_round_trips_through_aggregate() {
-    let block = n4("192.168.4.0/22");
-    let (left, right) = block.split_halves().unwrap();
-    assert_eq!(left.aggregate(&right), Some(block));
+fn v4_to_range_endpoints() {
+    assert_eq!(n4("10.0.0.1/32").to_range_endpoints(), (0x0a00_0001, 0x0a00_0001));
+    assert_eq!(n4("10.0.0.0/24").to_range_endpoints(), (0x0a00_0000, 0x0a00_00ff));
+    assert_eq!(raw4("10.0.0.99/24").to_range_endpoints(), (0x0a00_0000, 0x0a00_00ff));
+    assert_eq!(n4("0.0.0.0/0").to_range_endpoints(), (0, u32::MAX));
+    assert_eq!(n4("128.0.0.0/1").to_range_endpoints(), (0x8000_0000, u32::MAX));
 }
 
 // ---------------------------------------------------------------------------
@@ -348,11 +375,16 @@ fn v4_is_contiguous_with() {
 }
 
 #[test]
-fn v4_address_count() {
-    assert_eq!(n4("10.0.0.1/32").address_count(), Some(1));
-    assert_eq!(n4("10.0.0.0/24").address_count(), Some(256));
-    assert_eq!(n4("10.0.0.0/8").address_count(), Some(16_777_216));
-    assert_eq!(n4("0.0.0.0/0").address_count(), Some(4_294_967_296));
+fn v4_write_formatted_matches_format_block() {
+    for nb in l4(&["0.0.0.0/0", "10.0.0.0/8", "192.168.1.0/24", "255.255.255.255/32"]) {
+        for fmt in
+            [OutputFormat::Cidr, OutputFormat::Netmask, OutputFormat::Wildcard, OutputFormat::Range]
+        {
+            let mut buf = Vec::new();
+            nb.write_formatted(fmt, &mut buf).unwrap();
+            assert_eq!(String::from_utf8(buf).unwrap(), format_block(&nb, fmt));
+        }
+    }
 }
 
 #[test]
@@ -455,23 +487,13 @@ fn v6_is_canonical() {
 }
 
 #[test]
-fn v6_contains_and_aggregate() {
+fn v6_contains_and_range_endpoints() {
     assert!(n6("2001:db8::/32").contains(&n6("2001:db8:1::/48")));
     assert!(!n6("2001:db8::/32").contains(&n6("2001:db9::/32")));
     assert!(n6("::/0").contains(&n6("ffff::/16")));
-    assert_eq!(n6("2001:db8::/33").aggregate(&n6("2001:db8:8000::/33")), Some(n6("2001:db8::/32")));
-    assert_eq!(n6("2001:db8::/33").aggregate(&n6("2001:db9::/33")), None);
-    assert_eq!(n6("::/0").aggregate(&n6("::/0")), None);
-}
-
-#[test]
-fn v6_split_halves() {
-    assert_eq!(n6("::/0").split_halves(), Some((n6("::/1"), n6("8000::/1"))));
-    assert_eq!(
-        n6("2001:db8::/127").split_halves(),
-        Some((n6("2001:db8::/128"), n6("2001:db8::1/128")))
-    );
-    assert_eq!(n6("::1/128").split_halves(), None);
+    assert_eq!(n6("::/0").to_range_endpoints(), (0, u128::MAX));
+    assert_eq!(n6("::1/128").to_range_endpoints(), (1, 1));
+    assert_eq!(n6("8000::/1").to_range_endpoints(), (1u128 << 127, u128::MAX));
 }
 
 #[test]
@@ -496,12 +518,23 @@ fn v6_is_contiguous_with() {
 }
 
 #[test]
-fn v6_address_count() {
-    assert_eq!(n6("::1/128").address_count(), Some(1));
-    assert_eq!(n6("2001:db8::/64").address_count(), Some(1u128 << 64));
-    assert_eq!(n6("2001:db8::/127").address_count(), Some(2));
-    // 2^128 does not fit in u128 and is reported as None
-    assert_eq!(n6("::/0").address_count(), None);
+fn v6_write_formatted_matches_format_block() {
+    for nb in l6(&[
+        "::/0",
+        "::1/128",
+        "::ffff:192.0.2.0/120",
+        "2001:db8::/32",
+        "2001:db8:0:1::/64",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",
+    ]) {
+        for fmt in
+            [OutputFormat::Cidr, OutputFormat::Netmask, OutputFormat::Wildcard, OutputFormat::Range]
+        {
+            let mut buf = Vec::new();
+            nb.write_formatted(fmt, &mut buf).unwrap();
+            assert_eq!(String::from_utf8(buf).unwrap(), format_block(&nb, fmt));
+        }
+    }
 }
 
 #[test]
@@ -816,59 +849,34 @@ fn aggregate_output_is_sorted() {
 }
 
 // ---------------------------------------------------------------------------
-// Overlap helpers
-// ---------------------------------------------------------------------------
-
-#[test]
-fn overlap_helpers() {
-    let a = n4("10.0.0.0/24");
-    let b = n4("10.0.0.0/25");
-    let c = n4("10.0.5.0/24");
-    let z = n4("9.0.0.0/8");
-
-    assert!(overlaps(&a, &b));
-    assert!(overlaps(&b, &a));
-    assert!(overlaps(&a, &a));
-    assert!(!overlaps(&a, &c));
-
-    assert!(ends_before(&z, &a));
-    assert!(!ends_before(&a, &z));
-    assert!(!ends_before(&a, &b), "overlapping blocks are never 'before'");
-
-    assert!(starts_after(&c, &a));
-    assert!(!starts_after(&a, &c));
-    assert!(!starts_after(&b, &a), "overlapping blocks are never 'after'");
-}
-
-// ---------------------------------------------------------------------------
-// subtract_single
+// subtract_set (single-block cases)
 // ---------------------------------------------------------------------------
 
 #[test]
 fn subtract_single_identical_block() {
-    assert!(subtract_single(n4("10.0.0.0/24"), &n4("10.0.0.0/24")).is_empty());
+    assert!(subtract_set(l4(&["10.0.0.0/24"]), &l4(&["10.0.0.0/24"])).is_empty());
 }
 
 #[test]
 fn subtract_single_disjoint_block() {
-    let out = subtract_single(n4("10.0.0.0/24"), &n4("10.0.1.0/24"));
+    let out = subtract_set(l4(&["10.0.0.0/24"]), &l4(&["10.0.1.0/24"]));
     assert_eq!(strs(&out), ["10.0.0.0/24"]);
 }
 
 #[test]
 fn subtract_single_block_inside_exclude() {
-    assert!(subtract_single(n4("10.0.0.0/24"), &n4("10.0.0.0/8")).is_empty());
+    assert!(subtract_set(l4(&["10.0.0.0/24"]), &l4(&["10.0.0.0/8"])).is_empty());
 }
 
 #[test]
 fn subtract_single_half() {
-    let out = subtract_single(n4("10.0.0.0/24"), &n4("10.0.0.0/25"));
+    let out = subtract_set(l4(&["10.0.0.0/24"]), &l4(&["10.0.0.0/25"]));
     assert_eq!(strs(&out), ["10.0.0.128/25"]);
 }
 
 #[test]
 fn subtract_single_host_from_slash24() {
-    let out = subtract_single(n4("10.0.0.0/24"), &n4("10.0.0.5/32"));
+    let out = subtract_set(l4(&["10.0.0.0/24"]), &l4(&["10.0.0.5/32"]));
     assert_eq!(
         strs(&out),
         [
@@ -882,13 +890,13 @@ fn subtract_single_host_from_slash24() {
             "10.0.0.128/25",
         ]
     );
-    let total: u128 = out.iter().map(|b| b.address_count().unwrap()).sum();
+    let total: u128 = out.iter().map(addr_count_v4).sum();
     assert_eq!(total, 255, "one address removed from a /24");
 }
 
 #[test]
 fn subtract_single_v6() {
-    let out = subtract_single(n6("2001:db8::/32"), &n6("2001:db8::/33"));
+    let out = subtract_set(l6(&["2001:db8::/32"]), &l6(&["2001:db8::/33"]));
     assert_eq!(strs(&out), ["2001:db8:8000::/33"]);
 }
 
@@ -936,7 +944,7 @@ fn subtract_set_partial_span_across_blocks() {
 fn subtract_set_several_excludes_inside_one_block() {
     let excludes = aggregate_netblocks(l4(&["10.0.0.0/28", "10.0.0.32/28", "10.0.0.64/28"]));
     let out = subtract_set(l4(&["10.0.0.0/24"]), &excludes);
-    let total: u128 = out.iter().map(|b| b.address_count().unwrap()).sum();
+    let total: u128 = out.iter().map(addr_count_v4).sum();
     assert_eq!(total, 256 - 48);
     for excluded in [10u8, 40, 70] {
         let addr = u32::from(Ipv4Addr::new(10, 0, 0, excluded));
@@ -1123,44 +1131,98 @@ fn format_blocks_empty_input() {
 }
 
 #[test]
-fn write_lines_emits_every_line() {
-    let mut out = Vec::new();
-    write_lines(&["a".to_string(), "b".to_string()], &mut out).unwrap();
-    assert_eq!(String::from_utf8(out).unwrap(), "a\nb\n");
+fn write_range_set_emits_all_formats_and_counts() {
+    let set = build_range_set(l4(&["10.0.1.0/24", "10.0.2.0/24", "192.168.0.0/24"]));
+
+    let mut out_cidr = Vec::new();
+    let count_cidr =
+        write_range_set::<NetblockV4>(&set, OutputFormat::Cidr, &mut out_cidr).unwrap();
+    assert_eq!(count_cidr, 3);
+    assert_eq!(String::from_utf8(out_cidr).unwrap(), "10.0.1.0/24\n10.0.2.0/24\n192.168.0.0/24\n");
+
+    // Range output merges 10.0.1.0/24 + 10.0.2.0/24 into a single contiguous range.
+    let mut out_range = Vec::new();
+    let count_range =
+        write_range_set::<NetblockV4>(&set, OutputFormat::Range, &mut out_range).unwrap();
+    assert_eq!(count_range, 2);
+    assert_eq!(
+        String::from_utf8(out_range).unwrap(),
+        "10.0.1.0-10.0.2.255\n192.168.0.0-192.168.0.255\n"
+    );
 }
 
 #[test]
-fn write_lines_propagates_write_errors() {
+fn write_range_set_propagates_write_errors() {
     // Regression guard: write failures must not be silently swallowed
-    assert!(write_lines(&["x".to_string()], &mut FailingWriter).is_err());
+    let set = build_range_set(l4(&["10.0.0.0/24"]));
+    assert!(write_range_set::<NetblockV4>(&set, OutputFormat::Cidr, &mut FailingWriter).is_err());
+    assert!(write_range_set::<NetblockV4>(&set, OutputFormat::Range, &mut FailingWriter).is_err());
+}
+
+#[test]
+fn write_json_range_set_member_matches_json_array_member() {
+    let set = build_range_set(l4(&["10.0.1.0/24", "10.0.2.0/24", "192.168.0.0/24"]));
+    let blocks = sorted_ranges_to_netblocks::<NetblockV4>(set.ranges());
+
+    for fmt in
+        [OutputFormat::Cidr, OutputFormat::Range, OutputFormat::Netmask, OutputFormat::Wildcard]
+    {
+        let mut streamed = Vec::new();
+        let count = write_json_range_set_member::<NetblockV4>("results4", &set, fmt, &mut streamed)
+            .unwrap();
+        let expected_items = format_blocks(&blocks, fmt);
+        assert_eq!(count, expected_items.len());
+        assert_eq!(
+            String::from_utf8(streamed).unwrap(),
+            json_array_member("results4", &expected_items, 1)
+        );
+    }
+
+    let empty = RangeSetBlaze::<u32>::new();
+    let mut streamed = Vec::new();
+    let count = write_json_range_set_member::<NetblockV4>(
+        "results4",
+        &empty,
+        OutputFormat::Cidr,
+        &mut streamed,
+    )
+    .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(String::from_utf8(streamed).unwrap(), "  \"results4\": []");
 }
 
 // ---------------------------------------------------------------------------
-// total_addresses_string
+// total_addresses_v4 / total_addresses_v6
 // ---------------------------------------------------------------------------
 
 const TWO_POW_128: &str = "340282366920938463463374607431768211456";
 
 #[test]
-fn total_addresses_v4() {
-    assert_eq!(total_addresses_string(&Vec::<NetblockV4>::new()), "0");
-    assert_eq!(total_addresses_string(&l4(&["10.0.0.0/24"])), "256");
-    assert_eq!(total_addresses_string(&l4(&["10.0.0.0/24", "10.0.5.1/32"])), "257");
-    assert_eq!(total_addresses_string(&l4(&["0.0.0.0/0"])), "4294967296");
+fn total_addresses_v4_counts() {
+    assert_eq!(total_addresses_v4(&build_range_set(Vec::<NetblockV4>::new())), "0");
+    assert_eq!(total_addresses_v4(&build_range_set(l4(&["10.0.0.0/24"]))), "256");
+    assert_eq!(total_addresses_v4(&build_range_set(l4(&["10.0.0.0/24", "10.0.5.1/32"]))), "257");
+    assert_eq!(total_addresses_v4(&build_range_set(l4(&["0.0.0.0/0"]))), "4294967296");
 }
 
 #[test]
 fn total_addresses_v6_whole_space() {
-    assert_eq!(total_addresses_string(&l6(&["::/0"])), TWO_POW_128);
-    // Two halves also sum to exactly 2^128, which overflows u128
-    assert_eq!(total_addresses_string(&l6(&["::/1", "8000::/1"])), TWO_POW_128);
+    assert_eq!(total_addresses_v6(&build_range_set(l6(&["::/0"]))), TWO_POW_128);
+    // Two halves also sum to exactly 2^128, represented as UIntPlusOne::MaxPlusOne
+    assert_eq!(total_addresses_v6(&build_range_set(l6(&["::/1", "8000::/1"]))), TWO_POW_128);
 }
 
 #[test]
 fn total_addresses_v6_partial() {
-    assert_eq!(total_addresses_string(&l6(&["::1/128"])), "1");
-    assert_eq!(total_addresses_string(&l6(&["2001:db8::/64"])), "18446744073709551616");
-    assert_eq!(total_addresses_string(&l6(&["::/1"])), "170141183460469231731687303715884105728");
+    assert_eq!(total_addresses_v6(&build_range_set(l6(&["::1/128"]))), "1");
+    assert_eq!(
+        total_addresses_v6(&build_range_set(l6(&["2001:db8::/64"]))),
+        "18446744073709551616"
+    );
+    assert_eq!(
+        total_addresses_v6(&build_range_set(l6(&["::/1"]))),
+        "170141183460469231731687303715884105728"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1950,7 +2012,7 @@ fn property_aggregate_preserves_coverage_and_is_minimal() {
         for pair in after.windows(2) {
             assert!(!overlaps(&pair[0], &pair[1]), "output must be disjoint: {:?}", strs(&after));
             assert!(
-                pair[0].aggregate(&pair[1]).is_none(),
+                !are_siblings_v4(&pair[0], &pair[1]),
                 "output must be fully merged: {:?}",
                 strs(&after)
             );
@@ -2022,7 +2084,7 @@ fn property_range_to_prefixes_v4_covers_exactly() {
             assert!(pair[0].is_contiguous_with(&pair[1]), "blocks must tile the range");
         }
 
-        let total: u128 = blocks.iter().map(|b| b.address_count().unwrap()).sum();
+        let total: u128 = blocks.iter().map(addr_count_v4).sum();
         assert_eq!(total, (end - start) as u128 + 1, "range {}..={}", start, end);
     }
 }
@@ -2044,11 +2106,11 @@ fn property_range_to_prefixes_v6_covers_exactly() {
         }
 
         // A /0 covers 2^128 addresses, which cannot be summed in u128
-        if blocks.iter().any(|b| b.address_count().is_none()) {
+        if blocks.iter().any(|b| addr_count_v6(b).is_none()) {
             assert_eq!(blocks.len(), 1);
             assert_eq!((start, end), (0, u128::MAX));
         } else {
-            let total: u128 = blocks.iter().map(|b| b.address_count().unwrap()).sum();
+            let total: u128 = blocks.iter().map(|b| addr_count_v6(b).unwrap()).sum();
             assert_eq!(total, end - start + 1);
         }
     }
@@ -2120,15 +2182,132 @@ fn property_dedup_contained_leaves_no_containment() {
 }
 
 #[test]
-fn property_split_halves_and_aggregate_are_inverses() {
-    let mut rng = StdRng::seed_from_u64(0x5911_7);
+fn property_parse_ipv4_fast_matches_std() {
+    let mut rng = StdRng::seed_from_u64(0x194_FA57);
+    for _ in 0..5000 {
+        let ip = Ipv4Addr::from(rand_u32(&mut rng));
+        let s = ip.to_string();
+        assert_eq!(parse_ipv4_fast(&s), Some(ip));
+    }
+    for edge in [
+        "",
+        "0.0.0.0",
+        "255.255.255.255",
+        "00.0.0.0",
+        "01.2.3.4",
+        "1.02.3.4",
+        "1.2.3.04",
+        "1.2.3.00",
+        "256.0.0.1",
+        "1.2.3.4.",
+        ".1.2.3.4",
+        "+1.2.3.4",
+        "1.2.3",
+        "1.2.3.4.5",
+        "1.2.3.4a",
+        "999.999.999.999",
+    ] {
+        assert_eq!(parse_ipv4_fast(edge), Ipv4Addr::from_str(edge).ok(), "input {:?}", edge);
+    }
+}
+
+#[test]
+fn property_parse_and_write_ipv6_fast_match_std() {
+    let mut rng = StdRng::seed_from_u64(0x196_FA57);
+    for _ in 0..5000 {
+        // Generate addresses with varied zero-runs so RFC 5952 compression ties and
+        // edge cases are thoroughly exercised.
+        let mut segs = [0u16; 8];
+        for seg in &mut segs {
+            if rand_below(&mut rng, 3) != 0 {
+                *seg = (rand_u32(&mut rng) & 0xffff) as u16;
+            }
+        }
+        let ip = Ipv6Addr::from(segs);
+        let std_str = ip.to_string();
+        assert_eq!(parse_ipv6_fast(&std_str), Some(ip), "parse {:?}", std_str);
+        assert_eq!(
+            parse_ipv6_fast(&std_str.to_uppercase()),
+            Some(ip),
+            "parse uppercase {:?}",
+            std_str
+        );
+
+        let mut fast_buf = Vec::new();
+        write_ipv6_fast(ip, &mut fast_buf).unwrap();
+        assert_eq!(String::from_utf8(fast_buf).unwrap(), std_str, "format {:?}", ip);
+    }
+
+    for edge in [
+        "::",
+        "::1",
+        "::0",
+        "1::",
+        "::ffff:192.0.2.1",
+        "::192.0.2.1",
+        "2001:db8::1",
+        "2001:0db8:0000:0000:0000:0000:0000:0001",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ":",
+        ":::",
+        ":1",
+        "1:",
+        "1:::",
+        "::1::2",
+        "1:2:3:4:5:6:7::8",
+        "1:2:3:4:5:6:7:8::",
+        "1:2:3:4:5:6:7:8:9",
+        "00001::1",
+        "1:2:3:4:5:6:7",
+        "2001:db8::g",
+        "",
+        "10.0.0.1",
+    ] {
+        let std_res = Ipv6Addr::from_str(edge).ok();
+        assert_eq!(parse_ipv6_fast(edge), std_res, "input {:?}", edge);
+        if let Some(ip) = std_res {
+            let mut fast_buf = Vec::new();
+            write_ipv6_fast(ip, &mut fast_buf).unwrap();
+            assert_eq!(String::from_utf8(fast_buf).unwrap(), ip.to_string());
+        }
+    }
+}
+
+#[test]
+fn read_netblocks_handles_buffer_boundaries_and_invalid_utf8_across_chunks() {
+    // Use a tiny 7-byte BufReader so lines, BOM, and invalid UTF-8 sequences all
+    // cross internal buffer boundaries.
+    let mut input = Vec::new();
+    input.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    input.extend_from_slice(b"10.0.0.0/24\n");
+    input.extend_from_slice(b"\xff\xfeinvalid_utf8_spanning_chunks\n");
+    input.extend_from_slice(" \u{00A0}10.0.1.0/24\x0B \n".as_bytes());
+    input.extend_from_slice(b"2001:db8::/32"); // no trailing newline
+
+    let mut reader = io::BufReader::with_capacity(7, &input[..]);
+    let r = read_netblocks(&mut reader, InputFormat::Cidr, false, true, true, None).unwrap();
+    assert_eq!(r.utf8_invalid_lines, 1);
+    assert_eq!(r.total_lines, 3);
+    assert_eq!(r.invalid_lines, 0);
+    assert_eq!(strs(&aggregate_netblocks(r.v4)), ["10.0.0.0/23"]);
+    assert_eq!(strs(&aggregate_netblocks(r.v6)), ["2001:db8::/32"]);
+}
+
+#[test]
+fn subtract_many_excludes_from_slash8_is_exact() {
+    let mut rng = StdRng::seed_from_u64(0xE_C10D);
+    let mut excludes = Vec::with_capacity(2000);
+    let mut unique_hosts = BTreeSet::new();
     for _ in 0..2000 {
-        let prefix = rand_below(&mut rng, 32) as u8; // 0..=31, so a split is possible
-        let block = NetblockV4::new(Ipv4Addr::from(rand_u32(&mut rng)), prefix);
-        let (left, right) = block.split_halves().expect("prefix < 32 can always be split");
-        assert_eq!(left.aggregate(&right), Some(block));
-        assert!(block.contains(&left) && block.contains(&right));
-        assert!(!overlaps(&left, &right));
-        assert!(left.is_contiguous_with(&right));
+        let host = 0x0a00_0000u32 | (rand_u32(&mut rng) & 0x00ff_ffff);
+        unique_hosts.insert(host);
+        excludes.push(NetblockV4::new(Ipv4Addr::from(host), 32));
+    }
+    let main_set = build_range_set(l4(&["10.0.0.0/8"]));
+    let excl_set = build_range_set(excludes);
+    let rem = subtract_range_sets(main_set, excl_set);
+    assert_eq!(rem.len(), (1u64 << 24) - unique_hosts.len() as u64);
+    for &h in &unique_hosts {
+        assert!(!rem.contains(h));
     }
 }

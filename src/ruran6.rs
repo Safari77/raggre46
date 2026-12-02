@@ -58,11 +58,6 @@ fn parse_prefix_spec_bounded(s: &str, min: u8, max: u8) -> Result<Vec<u8>, Strin
 }
 
 fn main() {
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
-
     let args = Args::parse();
     let count = args.count;
     let allowed_prefixes: Vec<u8> = args.prefixes.into_iter().flatten().collect();
@@ -73,42 +68,47 @@ fn main() {
     // spawn siblings and children to ensure partial aggregation.
     let mut history: Vec<(u128, u8)> = Vec::with_capacity(count);
 
-    use std::io::Write;
-    let mut stdout = std::io::stdout().lock();
+    use std::io::{self, BufWriter, Write};
+    let mut stdout = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
 
     for _ in 0..count {
         let action = rng.random_range(0..100);
 
-        if history.is_empty() || action < 50 {
+        let write_res = if history.is_empty() || action < 50 {
             // 50% chance: Completely new random subnet
             let plen = if allowed_prefixes.is_empty() {
                 rng.random_range(32..=128)
             } else {
-                allowed_prefixes[rng.random_range(0..allowed_prefixes.len())]
+                let idx = rng.random_range(0..allowed_prefixes.len());
+                allowed_prefixes.get(idx).copied().unwrap_or(128)
             };
             let shift = 128 - plen;
             // Zero out host bits
             let net = if shift == 128 { 0 } else { (rng.random::<u128>() >> shift) << shift };
 
             history.push((net, plen));
-            let _ = writeln!(stdout, "{}/{}", Ipv6Addr::from(net), plen);
+            writeln!(stdout, "{}/{}", Ipv6Addr::from(net), plen)
         } else if action < 75 {
             // 25% chance: Sibling (Guarantees your aggregator will merge these up 1 level)
             let idx = rng.random_range(0..history.len());
-            let (net, plen) = history[idx];
+            let Some(&(net, plen)) = history.get(idx) else {
+                continue;
+            };
 
             if plen > 0 {
                 // Flip the last bit of the prefix network portion
                 let sibling = net ^ (1u128 << (128 - plen));
                 history.push((sibling, plen));
-                let _ = writeln!(stdout, "{}/{}", Ipv6Addr::from(sibling), plen);
+                writeln!(stdout, "{}/{}", Ipv6Addr::from(sibling), plen)
             } else {
-                let _ = writeln!(stdout, "{}/0", Ipv6Addr::from(net));
+                writeln!(stdout, "{}/0", Ipv6Addr::from(net))
             }
         } else {
             // 25% chance: Child route (Guarantees your aggregator will swallow this)
             let idx = rng.random_range(0..history.len());
-            let (net, plen) = history[idx];
+            let Some(&(net, plen)) = history.get(idx) else {
+                continue;
+            };
 
             if plen < 128 {
                 // Pick a deeper prefix length (constrained to --prefixes when set)
@@ -120,7 +120,8 @@ fn main() {
                     if valid.is_empty() {
                         None
                     } else {
-                        Some(valid[rng.random_range(0..valid.len())])
+                        let vidx = rng.random_range(0..valid.len());
+                        valid.get(vidx).copied()
                     }
                 };
 
@@ -134,18 +135,27 @@ fn main() {
                     let child_net = net | (val << (128 - child_plen));
 
                     history.push((child_net, child_plen));
-                    let _ = writeln!(stdout, "{}/{}", Ipv6Addr::from(child_net), child_plen);
+                    writeln!(stdout, "{}/{}", Ipv6Addr::from(child_net), child_plen)
                 } else {
                     // No allowed prefix is deeper than the parent; emit a duplicate
                     // (will also be swallowed by the aggregator)
                     history.push((net, plen));
-                    let _ = writeln!(stdout, "{}/{}", Ipv6Addr::from(net), plen);
+                    writeln!(stdout, "{}/{}", Ipv6Addr::from(net), plen)
                 }
             } else {
                 // It's a /128, just output a duplicate (will also be swallowed)
                 history.push((net, plen));
-                let _ = writeln!(stdout, "{}/{}", Ipv6Addr::from(net), plen);
+                writeln!(stdout, "{}/{}", Ipv6Addr::from(net), plen)
             }
+        };
+
+        if let Err(e) = write_res {
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                return;
+            }
+            eprintln!("error: {e}");
+            return;
         }
     }
+    let _ = stdout.flush();
 }

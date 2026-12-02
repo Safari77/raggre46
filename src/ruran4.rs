@@ -1,6 +1,7 @@
 use clap::Parser;
 use rand::RngExt;
 use std::env;
+use std::io::{self, BufWriter, Write};
 use std::net::Ipv4Addr;
 
 /// Generate random IPv4 addresses and netblocks.
@@ -82,35 +83,52 @@ fn generate_random_ipv4_with_prefix(prefix_len: u8) -> (Ipv4Addr, u8) {
 }
 
 fn main() {
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
-
     let _ = env::args_os();
     let args = Args::parse();
     let count = args.count;
     let allowed_prefixes: Vec<u8> = args.prefixes.into_iter().flatten().collect();
 
+    let mut stdout = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
+
     if allowed_prefixes.is_empty() {
         let half_count = count / 2;
 
         for _ in 0..half_count {
-            println!("{}/32", generate_random_ipv4());
+            if let Err(e) = writeln!(stdout, "{}/32", generate_random_ipv4()) {
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    return;
+                }
+                eprintln!("error: {e}");
+                return;
+            }
         }
 
         for _ in 0..half_count {
             let (ip, prefix_len) = generate_random_ipv4_netblock();
-            println!("{}/{}", ip, prefix_len);
+            if let Err(e) = writeln!(stdout, "{}/{}", ip, prefix_len) {
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    return;
+                }
+                eprintln!("error: {e}");
+                return;
+            }
         }
     } else {
         // Pick uniformly from the allowed prefix lengths for every entry
         let mut rng = rand::rng();
         for _ in 0..count {
             let idx = rng.random_range(0..allowed_prefixes.len());
-            let prefix_len = allowed_prefixes[idx];
-            let (ip, plen) = generate_random_ipv4_with_prefix(prefix_len);
-            println!("{}/{}", ip, plen);
+            if let Some(&prefix_len) = allowed_prefixes.get(idx) {
+                let (ip, plen) = generate_random_ipv4_with_prefix(prefix_len);
+                if let Err(e) = writeln!(stdout, "{}/{}", ip, plen) {
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        return;
+                    }
+                    eprintln!("error: {e}");
+                    return;
+                }
+            }
         }
     }
+    let _ = stdout.flush();
 }

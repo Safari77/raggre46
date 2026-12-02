@@ -1,11 +1,19 @@
 use clap::Parser;
+use range_set_blaze::{CheckSortedDisjoint, Integer, RangeSetBlaze, UIntPlusOne};
 use std::error::Error;
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::ops::RangeInclusive;
 use std::process::ExitCode;
 use std::str::FromStr;
 use unicode_segmentation::UnicodeSegmentation;
+
+/// Buffer size (64 KiB) used for buffered file/stdin reads and stdout writes.
+const IO_BUF_CAPACITY: usize = 64 * 1024;
+
+/// 2^128 in decimal (`u128::MAX + 1`); the single IPv6 total that overflows `u128`.
+const FULL_IPV6_SPACE: &str = "340282366920938463463374607431768211456";
 
 // ---------------------------------------------------------------------------
 // Exit statuses
@@ -206,18 +214,24 @@ enum InputFormat {
 // ---------------------------------------------------------------------------
 
 trait Aggregateable: Ord + Copy + fmt::Display {
+    /// Native integer address type used by `RangeSetBlaze`.
+    type Addr: Integer;
+
+    /// Lazy iterator yielding the minimal CIDR prefixes covering an inclusive range.
+    type PrefixIter: Iterator<Item = Self>;
+
     /// Return a copy of this netblock with all host bits beyond `prefix_len` cleared.
     fn canonical(self) -> Self;
 
     /// Return true if `other` is a subnet of `self`.
     fn contains(&self, other: &Self) -> bool;
 
-    /// Combine sibling netblocks into one, if possible.
-    fn aggregate(&self, other: &Self) -> Option<Self>;
+    /// Return the inclusive `(start, end)` address bounds covered by this netblock
+    /// after masking off any host bits.
+    fn to_range_endpoints(self) -> (Self::Addr, Self::Addr);
 
-    /// Split a netblock into its two child halves (prefix_len + 1).
-    /// Returns None if already at maximum prefix length.
-    fn split_halves(&self) -> Option<(Self, Self)>;
+    /// Iterate over the minimal set of CIDR prefixes covering `start..=end`.
+    fn range_prefixes(start: Self::Addr, end: Self::Addr) -> Self::PrefixIter;
 
     /// Format just the first address of this prefix.
     fn display_start(&self) -> String;
@@ -232,14 +246,15 @@ trait Aggregateable: Ord + Copy + fmt::Display {
     /// implementations fall back to CIDR since wildcard masks are IPv4-only.
     fn display_wildcard(&self) -> String;
 
+    /// Write this netblock in `fmt` directly to `out` without intermediate `String` allocation.
+    fn write_formatted(&self, fmt: OutputFormat, out: &mut impl Write) -> io::Result<()>;
+
+    /// Write a merged inclusive address range `start..=end` directly to `out`.
+    fn write_range(start: Self::Addr, end: Self::Addr, out: &mut impl Write) -> io::Result<()>;
+
     /// Return true if the last address of self is immediately followed
     /// by the first address of `next` (i.e., they form a contiguous range).
     fn is_contiguous_with(&self, next: &Self) -> bool;
-
-    /// Number of addresses covered by this prefix, as an exact u128.
-    /// Returns None only for the whole IPv6 space (/0), whose count is 2^128
-    /// and therefore one larger than u128::MAX.
-    fn address_count(&self) -> Option<u128>;
 }
 
 // ---------------------------------------------------------------------------
@@ -257,18 +272,352 @@ impl fmt::Display for NetblockParseError {
 
 impl Error for NetblockParseError {}
 
+/// Fixed-capacity stack byte buffer for panic-free, allocation-free formatting.
+struct StackBuf<const N: usize> {
+    data: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    #[inline]
+    const fn new() -> Self {
+        Self { data: [0; N], len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        if let Some(slot) = self.data.get_mut(self.len) {
+            *slot = byte;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn push_slice(&mut self, bytes: &[u8]) {
+        if let Some(dst) = self.data.get_mut(self.len..self.len + bytes.len()) {
+            dst.copy_from_slice(bytes);
+            self.len += bytes.len();
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        self.data.get(..self.len).unwrap_or(&self.data)
+    }
+}
+
+/// Convert a 4-bit nibble (`0..=15`) to its lowercase ASCII hex byte.
+#[inline]
+const fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10 { b'0' + nibble } else { b'a' + (nibble - 10) }
+}
+
+/// Write a `u8` in decimal into `buf`.
+#[inline]
+fn push_u8_dec<const N: usize>(val: u8, buf: &mut StackBuf<N>) {
+    if val >= 100 {
+        let rem = val % 100;
+        buf.push_slice(&[b'0' + val / 100, b'0' + rem / 10, b'0' + rem % 10]);
+    } else if val >= 10 {
+        buf.push_slice(&[b'0' + val / 10, b'0' + val % 10]);
+    } else {
+        buf.push(b'0' + val);
+    }
+}
+
+/// Write an IPv4 address in dotted-decimal form into `buf`.
+#[inline]
+fn push_ipv4<const N: usize>(ip: Ipv4Addr, buf: &mut StackBuf<N>) {
+    let [a, b, c, d] = ip.octets();
+    push_u8_dec(a, buf);
+    buf.push(b'.');
+    push_u8_dec(b, buf);
+    buf.push(b'.');
+    push_u8_dec(c, buf);
+    buf.push(b'.');
+    push_u8_dec(d, buf);
+}
+
+/// Write a `u16` in lowercase hexadecimal (no leading zeros) into `buf`.
+#[inline]
+fn push_u16_hex<const N: usize>(val: u16, buf: &mut StackBuf<N>) {
+    let mut started = false;
+    for shift in [12u32, 8, 4] {
+        let nibble = ((val >> shift) & 0xf) as u8;
+        if nibble != 0 || started {
+            buf.push(hex_digit(nibble));
+            started = true;
+        }
+    }
+    buf.push(hex_digit((val & 0xf) as u8));
+}
+
+/// Write an IPv6 address in RFC 5952 canonical form directly to `out`.
+/// Addresses with leading zero groups (`::/80`, covering `::`, `::1`, IPv4-compatible,
+/// and IPv4-mapped forms) delegate to `Ipv6Addr::Display` so special dotted-quad
+/// formatting stays identical to `std`.
+#[inline]
+fn write_ipv6_fast(ip: Ipv6Addr, out: &mut impl Write) -> io::Result<()> {
+    let segs = ip.segments();
+    if (segs[0] | segs[1] | segs[2] | segs[3] | segs[4]) == 0 {
+        return write!(out, "{ip}");
+    }
+    // Find the longest run of consecutive zero segments (length >= 2); first run wins ties.
+    let mut best_start = 0usize;
+    let mut best_len = 0usize;
+    let mut cur_start = 0usize;
+    let mut cur_len = 0usize;
+    for (i, &seg) in segs.iter().enumerate() {
+        if seg == 0 {
+            if cur_len == 0 {
+                cur_start = i;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+
+    let mut buf = StackBuf::<40>::new();
+    if best_len >= 2 {
+        for (i, &seg) in segs.iter().take(best_start).enumerate() {
+            if i > 0 {
+                buf.push(b':');
+            }
+            push_u16_hex(seg, &mut buf);
+        }
+        buf.push_slice(b"::");
+        for (i, &seg) in segs.iter().skip(best_start + best_len).enumerate() {
+            if i > 0 {
+                buf.push(b':');
+            }
+            push_u16_hex(seg, &mut buf);
+        }
+    } else {
+        for (i, &seg) in segs.iter().enumerate() {
+            if i > 0 {
+                buf.push(b':');
+            }
+            push_u16_hex(seg, &mut buf);
+        }
+    }
+    out.write_all(buf.as_slice())
+}
+
+/// Fast strict IPv4 parser matching `Ipv4Addr::from_str` (rejects leading zeros,
+/// signs, out-of-range octets, and trailing characters).
+#[inline]
+fn parse_ipv4_fast(s: &str) -> Option<Ipv4Addr> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 7 || bytes.len() > 15 {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    let mut idx = 0usize;
+    for (i, octet) in octets.iter_mut().enumerate() {
+        let start = idx;
+        let first = *bytes.get(idx)?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        let mut val = u16::from(first - b'0');
+        idx += 1;
+        if first != b'0' {
+            while let Some(&b) = bytes.get(idx) {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                val = val * 10 + u16::from(b - b'0');
+                idx += 1;
+                if val > 255 || idx - start > 3 {
+                    return None;
+                }
+            }
+        }
+        *octet = u8::try_from(val).ok()?;
+        if i < 3 {
+            if *bytes.get(idx)? != b'.' {
+                return None;
+            }
+            idx += 1;
+        }
+    }
+    if idx != bytes.len() {
+        return None;
+    }
+    Some(Ipv4Addr::from(octets))
+}
+
+/// Lookup table mapping each byte to its hexadecimal digit value (`0..=15`),
+/// or `0xFF` for non-hex bytes. Eliminates unpredictable `0-9` vs `a-f` branches
+/// in `parse_ipv6_fast`.
+#[rustfmt::skip]
+const HEX_VAL: [u8; 256] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+];
+
+/// Fast strict IPv6 parser matching `Ipv6Addr::from_str`. Pure hexadecimal
+/// addresses are parsed directly using `HEX_VAL` without speculatively trying
+/// an IPv4 tail; addresses containing `.` (IPv4-embedded forms) delegate to
+/// `Ipv6Addr::from_str`.
+#[inline]
+fn parse_ipv6_fast(s: &str) -> Option<Ipv6Addr> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 45 {
+        return None;
+    }
+
+    let mut groups = [0u16; 8];
+    let mut count = 0usize;
+    let mut compress_at: Option<usize> = None;
+    let mut idx = 0usize;
+
+    // Leading "::"
+    if let Some(rest) = bytes.strip_prefix(b"::") {
+        compress_at = Some(0);
+        idx = 2;
+        if rest.is_empty() {
+            return Some(Ipv6Addr::UNSPECIFIED);
+        }
+    } else if bytes.starts_with(b":") {
+        return None;
+    }
+
+    while idx < bytes.len() {
+        let mut val = 0u16;
+        let mut digits = 0usize;
+        while let Some(&b) = bytes.get(idx) {
+            let digit = HEX_VAL.get(usize::from(b)).copied().unwrap_or(0xFF);
+            if digit == 0xFF {
+                if b == b'.' {
+                    return Ipv6Addr::from_str(s).ok();
+                }
+                break;
+            }
+            digits += 1;
+            if digits > 4 {
+                return None;
+            }
+            val = (val << 4) | u16::from(digit);
+            idx += 1;
+        }
+        if digits == 0 {
+            return None;
+        }
+        let slot = groups.get_mut(count)?;
+        *slot = val;
+        count += 1;
+
+        match bytes.get(idx) {
+            None => break,
+            Some(&b':') => idx += 1,
+            Some(_) => return None,
+        }
+        match bytes.get(idx) {
+            // Single trailing ':' is invalid
+            None => return None,
+            Some(&b':') => {
+                if compress_at.is_some() {
+                    return None;
+                }
+                compress_at = Some(count);
+                idx += 1;
+                if idx == bytes.len() {
+                    break;
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    if let Some(pos) = compress_at {
+        // "::" must replace at least one zero group, so total explicit groups must be < 8.
+        if count >= 8 {
+            return None;
+        }
+        let tail = count - pos;
+        let mut expanded = [0u16; 8];
+        for (dst, &src) in expanded.iter_mut().zip(groups.iter().take(pos)) {
+            *dst = src;
+        }
+        for (dst, &src) in
+            expanded.iter_mut().skip(8 - tail).zip(groups.iter().skip(pos).take(tail))
+        {
+            *dst = src;
+        }
+        Some(Ipv6Addr::from(expanded))
+    } else if count == 8 {
+        Some(Ipv6Addr::from(groups))
+    } else {
+        None
+    }
+}
+
+/// Trim leading and trailing whitespace identically to `str::trim()`, using a
+/// fast byte scan when the string is pure ASCII.
+#[inline]
+fn trim_ws(s: &str) -> &str {
+    if !s.is_ascii() {
+        return s.trim();
+    }
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
+    let mut b = s.as_bytes();
+    let mut start = 0usize;
+    while let Some((&first, rest)) = b.split_first() {
+        if !is_ws(first) {
+            break;
+        }
+        b = rest;
+        start += 1;
+    }
+    while let Some((&last, rest)) = b.split_last() {
+        if !is_ws(last) {
+            break;
+        }
+        b = rest;
+    }
+    s.get(start..start + b.len()).unwrap_or("")
+}
+
 /// Strictly parse a prefix length: ASCII digits only (no sign, no leading
 /// zeros except "0" itself), and the value must not exceed `max`.
 /// Rejects forms like "+24" and "024" that u8::from_str would accept.
+#[inline]
 fn parse_prefix_strict(s: &str, max: u8) -> Option<u8> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 3 {
         return None;
     }
-    if s.len() > 1 && s.starts_with('0') {
+    if bytes.len() > 1 && bytes.starts_with(b"0") {
         return None;
     }
-    let prefix = s.parse::<u8>().ok()?;
-    if prefix <= max { Some(prefix) } else { None }
+    let mut val = 0u16;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + u16::from(b - b'0');
+    }
+    u8::try_from(val).ok().filter(|&p| p <= max)
 }
 
 /// Convert an IPv4 netmask into its prefix length.
@@ -276,13 +625,13 @@ fn parse_prefix_strict(s: &str, max: u8) -> Option<u8> {
 /// part of the leading run of ones; 255.0.255.0 and friends are rejected.
 fn netmask_to_prefix_v4(mask: u32) -> Option<u8> {
     let ones = mask.leading_ones();
-    if mask.count_ones() == ones { Some(ones as u8) } else { None }
+    if mask.count_ones() == ones { u8::try_from(ones).ok() } else { None }
 }
 
 /// Convert an IPv6 netmask into its prefix length (see `netmask_to_prefix_v4`).
 fn netmask_to_prefix_v6(mask: u128) -> Option<u8> {
     let ones = mask.leading_ones();
-    if mask.count_ones() == ones { Some(ones as u8) } else { None }
+    if mask.count_ones() == ones { u8::try_from(ones).ok() } else { None }
 }
 
 // ---------------------------------------------------------------------------
@@ -308,19 +657,6 @@ impl NetblockV4 {
         Self { network: Ipv4Addr::from(masked), prefix_len }
     }
 
-    /// Return true if both have the same prefix_len and differ only
-    /// in the last bit of the prefix (siblings in the address space).
-    #[inline]
-    fn aggregateable_with(&self, other: &NetblockV4) -> bool {
-        if self.prefix_len != other.prefix_len || self.prefix_len == 0 {
-            return false;
-        }
-        let shift = 32 - self.prefix_len;
-        let s = u32::from(self.network) >> shift;
-        let o = u32::from(other.network) >> shift;
-        (s ^ o) == 1 // Ensures they differ by EXACTLY the last bit of the prefix
-    }
-
     /// Check if a network address is canonical (i.e., all bits beyond prefix are zero)
     #[inline]
     fn is_canonical(&self) -> bool {
@@ -334,7 +670,55 @@ impl NetblockV4 {
     }
 }
 
+/// Lazy iterator decomposing an inclusive IPv4 address range into minimal CIDR prefixes.
+struct PrefixesV4 {
+    cur: u32,
+    end: u32,
+    done: bool,
+}
+
+impl PrefixesV4 {
+    #[inline]
+    fn new(start: u32, end: u32) -> Self {
+        Self { cur: start, end, done: start > end }
+    }
+}
+
+impl Iterator for PrefixesV4 {
+    type Item = NetblockV4;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let cur = self.cur;
+        // 0u32.trailing_zeros() == 32, so alignment works for 0.0.0.0 without branching.
+        let trailing = cur.trailing_zeros();
+        let span = self.end - cur;
+        let max_size_bits = if span == u32::MAX { 32 } else { (span + 1).ilog2() };
+        let bits = trailing.min(max_size_bits);
+        let prefix_len = u8::try_from(32 - bits).unwrap_or(0);
+        // `bits <= trailing` guarantees the low `bits` bits of `cur` are already zero.
+        let block = NetblockV4 { network: Ipv4Addr::from(cur), prefix_len };
+
+        if bits == 32 {
+            self.done = true;
+        } else {
+            let step = 1u32 << bits;
+            match cur.checked_add(step) {
+                Some(next) if next <= self.end => self.cur = next,
+                _ => self.done = true,
+            }
+        }
+        Some(block)
+    }
+}
+
 impl Aggregateable for NetblockV4 {
+    type Addr = u32;
+    type PrefixIter = PrefixesV4;
+
     #[inline]
     fn canonical(self) -> Self {
         Self::new(self.network, self.prefix_len)
@@ -353,26 +737,19 @@ impl Aggregateable for NetblockV4 {
         ((u32::from(self.network) ^ u32::from(other.network)) >> shift) == 0
     }
 
-    /// Combine sibling netblocks into one with prefix_len - 1.
     #[inline]
-    fn aggregate(&self, other: &Self) -> Option<Self> {
-        if self.aggregateable_with(other) {
-            Some(Self::new(self.network, self.prefix_len - 1))
-        } else {
-            None
+    fn to_range_endpoints(self) -> (u32, u32) {
+        if self.prefix_len == 0 {
+            return (0, u32::MAX);
         }
+        let host_mask = (1u32 << (32 - self.prefix_len)) - 1;
+        let start = u32::from(self.network) & !host_mask;
+        (start, start | host_mask)
     }
 
     #[inline]
-    fn split_halves(&self) -> Option<(Self, Self)> {
-        if self.prefix_len >= 32 {
-            return None;
-        }
-        let new_len = self.prefix_len + 1;
-        let left = Self::new(self.network, new_len);
-        let right_bits = u32::from(self.network) | (1u32 << (31 - self.prefix_len));
-        let right = Self::new(Ipv4Addr::from(right_bits), new_len);
-        Some((left, right))
+    fn range_prefixes(start: u32, end: u32) -> PrefixesV4 {
+        PrefixesV4::new(start, end)
     }
 
     fn display_start(&self) -> String {
@@ -380,12 +757,7 @@ impl Aggregateable for NetblockV4 {
     }
 
     fn display_end(&self) -> String {
-        let start = u32::from(self.network);
-        let end = if self.prefix_len == 0 {
-            u32::MAX
-        } else {
-            start | ((1u32 << (32 - self.prefix_len)) - 1)
-        };
+        let (_, end) = self.to_range_endpoints();
         format!("{}", Ipv4Addr::from(end))
     }
 
@@ -401,35 +773,69 @@ impl Aggregateable for NetblockV4 {
         format!("{} {}", self.network, Ipv4Addr::from(wildcard))
     }
 
-    fn is_contiguous_with(&self, next: &Self) -> bool {
-        let start = u32::from(self.network);
-        let end = if self.prefix_len == 0 {
-            u32::MAX
-        } else {
-            start | ((1u32 << (32 - self.prefix_len)) - 1)
-        };
-        end < u32::MAX && end + 1 == u32::from(next.network)
+    #[inline]
+    fn write_formatted(&self, fmt: OutputFormat, out: &mut impl Write) -> io::Result<()> {
+        match fmt {
+            OutputFormat::Cidr => {
+                let mut buf = StackBuf::<20>::new();
+                push_ipv4(self.network, &mut buf);
+                buf.push(b'/');
+                push_u8_dec(self.prefix_len, &mut buf);
+                out.write_all(buf.as_slice())
+            }
+            OutputFormat::Netmask => {
+                let mask =
+                    if self.prefix_len == 0 { 0 } else { u32::MAX << (32 - self.prefix_len) };
+                let mut buf = StackBuf::<32>::new();
+                push_ipv4(self.network, &mut buf);
+                buf.push(b'/');
+                push_ipv4(Ipv4Addr::from(mask), &mut buf);
+                out.write_all(buf.as_slice())
+            }
+            OutputFormat::Wildcard => {
+                let mask =
+                    if self.prefix_len == 0 { 0 } else { u32::MAX << (32 - self.prefix_len) };
+                let mut buf = StackBuf::<32>::new();
+                push_ipv4(self.network, &mut buf);
+                buf.push(b' ');
+                push_ipv4(Ipv4Addr::from(!mask), &mut buf);
+                out.write_all(buf.as_slice())
+            }
+            OutputFormat::Range => {
+                let (start, end) = self.to_range_endpoints();
+                Self::write_range(start, end, out)
+            }
+        }
     }
 
     #[inline]
-    fn address_count(&self) -> Option<u128> {
-        // IPv4 maxes out at 2^32 addresses, which always fits in u128.
-        Some(1u128 << (32 - self.prefix_len))
+    fn write_range(start: u32, end: u32, out: &mut impl Write) -> io::Result<()> {
+        let mut buf = StackBuf::<32>::new();
+        push_ipv4(Ipv4Addr::from(start), &mut buf);
+        buf.push(b'-');
+        push_ipv4(Ipv4Addr::from(end), &mut buf);
+        out.write_all(buf.as_slice())
+    }
+
+    fn is_contiguous_with(&self, next: &Self) -> bool {
+        let (_, end) = self.to_range_endpoints();
+        end < u32::MAX && end + 1 == u32::from(next.network)
     }
 }
 
 impl FromStr for NetblockV4 {
     type Err = NetblockParseError;
 
+    #[inline]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Some((ip_str, prefix_str)) = s.split_once('/') {
-            let ip = Ipv4Addr::from_str(ip_str).map_err(|_| NetblockParseError)?;
+            let ip = parse_ipv4_fast(ip_str).ok_or(NetblockParseError)?;
             // Strict prefix parsing: rejects "+24", "024", and values > 32
             let prefix = parse_prefix_strict(prefix_str, 32).ok_or(NetblockParseError)?;
             return Ok(Self { network: ip, prefix_len: prefix });
         }
         // No /prefix => assume /32
-        if let Ok(ip) = Ipv4Addr::from_str(s) {
+        if let Some(ip) = parse_ipv4_fast(s) {
             return Ok(Self { network: ip, prefix_len: 32 });
         }
         Err(NetblockParseError)
@@ -447,15 +853,15 @@ impl fmt::Display for NetblockV4 {
 /// `is_canonical()` for --ignore-invalid.
 fn parse_netmask_v4(s: &str) -> Option<NetblockV4> {
     let (ip_str, mask_str) = s.split_once('/')?;
-    let ip = Ipv4Addr::from_str(ip_str.trim()).ok()?;
-    let mask = Ipv4Addr::from_str(mask_str.trim()).ok()?;
+    let ip = parse_ipv4_fast(trim_ws(ip_str))?;
+    let mask = parse_ipv4_fast(trim_ws(mask_str))?;
     let prefix = netmask_to_prefix_v4(u32::from(mask))?;
     Some(NetblockV4 { network: ip, prefix_len: prefix })
 }
 
 /// Parse a bare IPv4 address (no prefix and no mask) as a /32 netblock.
 fn parse_bare_v4(s: &str) -> Option<NetblockV4> {
-    Ipv4Addr::from_str(s).ok().map(|ip| NetblockV4 { network: ip, prefix_len: 32 })
+    parse_ipv4_fast(s).map(|ip| NetblockV4 { network: ip, prefix_len: 32 })
 }
 
 /// Try to parse `line` as a single IPv4 netblock in the formats allowed by
@@ -472,40 +878,11 @@ fn parse_netblock_v4(line: &str, fmt: InputFormat) -> Option<NetblockV4> {
     }
 }
 
-/// Convert an arbitrary IPv4 range [start, end] into the minimal set of CIDR prefixes.
-fn range_to_prefixes_v4(start: u32, end: u32) -> Vec<NetblockV4> {
-    let mut prefixes = Vec::new();
-    let mut cur = start;
-
-    while cur <= end {
-        // Find how many trailing zero bits `cur` has — this limits alignment
-        let trailing = if cur == 0 { 32 } else { cur.trailing_zeros() };
-
-        // Find the largest block size (power of 2) that fits within [cur, end]
-        let max_size_bits = if end - cur == u32::MAX { 32 } else { (end - cur + 1).ilog2() };
-
-        let bits = std::cmp::min(trailing, max_size_bits);
-        let prefix_len = 32 - bits as u8;
-
-        prefixes.push(NetblockV4::new(Ipv4Addr::from(cur), prefix_len));
-
-        // Advance past this block
-        let block_size: u64 = 1u64 << bits;
-        let next = cur as u64 + block_size;
-        if next > u32::MAX as u64 {
-            break; // We've covered through 255.255.255.255
-        }
-        cur = next as u32;
-    }
-
-    prefixes
-}
-
 /// Parse an IPv4 range line of the form "A.B.C.D-E.F.G.H"
 fn parse_range_v4(s: &str) -> Option<(u32, u32)> {
     let (start_str, end_str) = s.split_once('-')?;
-    let start = Ipv4Addr::from_str(start_str.trim()).ok()?;
-    let end = Ipv4Addr::from_str(end_str.trim()).ok()?;
+    let start = parse_ipv4_fast(trim_ws(start_str))?;
+    let end = parse_ipv4_fast(trim_ws(end_str))?;
     let start_u32 = u32::from(start);
     let end_u32 = u32::from(end);
     if start_u32 > end_u32 {
@@ -539,20 +916,6 @@ impl NetblockV6 {
         Self { network: Ipv6Addr::from(masked), prefix_len }
     }
 
-    /// True if both have the same prefix_len and differ only in the last bit of that prefix.
-    #[inline]
-    fn aggregateable_with(&self, other: &NetblockV6) -> bool {
-        // /0 cannot be aggregated further, and prefixes must match
-        if self.prefix_len != other.prefix_len || self.prefix_len == 0 {
-            return false;
-        }
-        let shift = 128 - self.prefix_len;
-        let s = u128::from(self.network) >> shift;
-        let o = u128::from(other.network) >> shift;
-        // XORing them should result in exactly 1 if they are perfect siblings
-        (s ^ o) == 1
-    }
-
     /// Check if an IPv6 address is canonical for its prefix (all bits beyond prefix are zero)
     #[inline]
     fn is_canonical(&self) -> bool {
@@ -566,7 +929,55 @@ impl NetblockV6 {
     }
 }
 
+/// Lazy iterator decomposing an inclusive IPv6 address range into minimal CIDR prefixes.
+struct PrefixesV6 {
+    cur: u128,
+    end: u128,
+    done: bool,
+}
+
+impl PrefixesV6 {
+    #[inline]
+    fn new(start: u128, end: u128) -> Self {
+        Self { cur: start, end, done: start > end }
+    }
+}
+
+impl Iterator for PrefixesV6 {
+    type Item = NetblockV6;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let cur = self.cur;
+        // 0u128.trailing_zeros() == 128, so alignment works for `::` without branching.
+        let trailing = cur.trailing_zeros();
+        let span = self.end - cur;
+        let max_size_bits = if span == u128::MAX { 128 } else { (span + 1).ilog2() };
+        let bits = trailing.min(max_size_bits);
+        let prefix_len = u8::try_from(128 - bits).unwrap_or(0);
+        // `bits <= trailing` guarantees the low `bits` bits of `cur` are already zero.
+        let block = NetblockV6 { network: Ipv6Addr::from(cur), prefix_len };
+
+        if bits == 128 {
+            self.done = true;
+        } else {
+            let step = 1u128 << bits;
+            match cur.checked_add(step) {
+                Some(next) if next <= self.end => self.cur = next,
+                _ => self.done = true,
+            }
+        }
+        Some(block)
+    }
+}
+
 impl Aggregateable for NetblockV6 {
+    type Addr = u128;
+    type PrefixIter = PrefixesV6;
+
     #[inline]
     fn canonical(self) -> Self {
         Self::new(self.network, self.prefix_len)
@@ -585,27 +996,19 @@ impl Aggregateable for NetblockV6 {
         ((u128::from(self.network) ^ u128::from(other.network)) >> shift) == 0
     }
 
-    /// Merge two siblings into a single netblock with prefix_len - 1, if possible.
     #[inline]
-    fn aggregate(&self, other: &Self) -> Option<Self> {
-        if self.aggregateable_with(other) {
-            // We create the bigger block by using `self.network` and prefix_len - 1
-            Some(Self::new(self.network, self.prefix_len - 1))
-        } else {
-            None
+    fn to_range_endpoints(self) -> (u128, u128) {
+        if self.prefix_len == 0 {
+            return (0, u128::MAX);
         }
+        let host_mask = (1u128 << (128 - self.prefix_len)) - 1;
+        let start = u128::from(self.network) & !host_mask;
+        (start, start | host_mask)
     }
 
     #[inline]
-    fn split_halves(&self) -> Option<(Self, Self)> {
-        if self.prefix_len >= 128 {
-            return None;
-        }
-        let new_len = self.prefix_len + 1;
-        let left = Self::new(self.network, new_len);
-        let right_bits = u128::from(self.network) | (1u128 << (127 - self.prefix_len));
-        let right = Self::new(Ipv6Addr::from(right_bits), new_len);
-        Some((left, right))
+    fn range_prefixes(start: u128, end: u128) -> PrefixesV6 {
+        PrefixesV6::new(start, end)
     }
 
     fn display_start(&self) -> String {
@@ -613,12 +1016,7 @@ impl Aggregateable for NetblockV6 {
     }
 
     fn display_end(&self) -> String {
-        let start = u128::from(self.network);
-        let end = if self.prefix_len == 0 {
-            u128::MAX
-        } else {
-            start | ((1u128 << (128 - self.prefix_len)) - 1)
-        };
+        let (_, end) = self.to_range_endpoints();
         format!("{}", Ipv6Addr::from(end))
     }
 
@@ -633,36 +1031,56 @@ impl Aggregateable for NetblockV6 {
         format!("{}/{}", self.network, self.prefix_len)
     }
 
-    fn is_contiguous_with(&self, next: &Self) -> bool {
-        let start = u128::from(self.network);
-        let end = if self.prefix_len == 0 {
-            u128::MAX
-        } else {
-            start | ((1u128 << (128 - self.prefix_len)) - 1)
-        };
-        end < u128::MAX && end + 1 == u128::from(next.network)
+    #[inline]
+    fn write_formatted(&self, fmt: OutputFormat, out: &mut impl Write) -> io::Result<()> {
+        match fmt {
+            OutputFormat::Cidr | OutputFormat::Wildcard => {
+                write_ipv6_fast(self.network, out)?;
+                let mut suffix = StackBuf::<4>::new();
+                suffix.push(b'/');
+                push_u8_dec(self.prefix_len, &mut suffix);
+                out.write_all(suffix.as_slice())
+            }
+            OutputFormat::Netmask => {
+                let mask =
+                    if self.prefix_len == 0 { 0 } else { u128::MAX << (128 - self.prefix_len) };
+                write_ipv6_fast(self.network, out)?;
+                out.write_all(b"/")?;
+                write_ipv6_fast(Ipv6Addr::from(mask), out)
+            }
+            OutputFormat::Range => {
+                let (start, end) = self.to_range_endpoints();
+                Self::write_range(start, end, out)
+            }
+        }
     }
 
     #[inline]
-    fn address_count(&self) -> Option<u128> {
-        // A /0 covers 2^128 addresses, which is one more than u128::MAX,
-        // so it cannot be represented; the caller treats None as 2^128.
-        if self.prefix_len == 0 { None } else { Some(1u128 << (128 - self.prefix_len)) }
+    fn write_range(start: u128, end: u128, out: &mut impl Write) -> io::Result<()> {
+        write_ipv6_fast(Ipv6Addr::from(start), out)?;
+        out.write_all(b"-")?;
+        write_ipv6_fast(Ipv6Addr::from(end), out)
+    }
+
+    fn is_contiguous_with(&self, next: &Self) -> bool {
+        let (_, end) = self.to_range_endpoints();
+        end < u128::MAX && end + 1 == u128::from(next.network)
     }
 }
 
 impl FromStr for NetblockV6 {
     type Err = NetblockParseError;
 
+    #[inline]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if let Some((ip_str, prefix_str)) = s.split_once('/') {
-            let ip = Ipv6Addr::from_str(ip_str).map_err(|_| NetblockParseError)?;
+            let ip = parse_ipv6_fast(ip_str).ok_or(NetblockParseError)?;
             // Strict prefix parsing: rejects "+64", "064", and values > 128
             let prefix = parse_prefix_strict(prefix_str, 128).ok_or(NetblockParseError)?;
             return Ok(Self { network: ip, prefix_len: prefix });
         }
         // No prefix => assume /128
-        if let Ok(ip) = Ipv6Addr::from_str(s) {
+        if let Some(ip) = parse_ipv6_fast(s) {
             return Ok(Self { network: ip, prefix_len: 128 });
         }
         Err(NetblockParseError)
@@ -680,15 +1098,15 @@ impl fmt::Display for NetblockV6 {
 /// `is_canonical()` for --ignore-invalid.
 fn parse_netmask_v6(s: &str) -> Option<NetblockV6> {
     let (ip_str, mask_str) = s.split_once('/')?;
-    let ip = Ipv6Addr::from_str(ip_str.trim()).ok()?;
-    let mask = Ipv6Addr::from_str(mask_str.trim()).ok()?;
+    let ip = parse_ipv6_fast(trim_ws(ip_str))?;
+    let mask = parse_ipv6_fast(trim_ws(mask_str))?;
     let prefix = netmask_to_prefix_v6(u128::from(mask))?;
     Some(NetblockV6 { network: ip, prefix_len: prefix })
 }
 
 /// Parse a bare IPv6 address (no prefix and no mask) as a /128 netblock.
 fn parse_bare_v6(s: &str) -> Option<NetblockV6> {
-    Ipv6Addr::from_str(s).ok().map(|ip| NetblockV6 { network: ip, prefix_len: 128 })
+    parse_ipv6_fast(s).map(|ip| NetblockV6 { network: ip, prefix_len: 128 })
 }
 
 /// Try to parse `line` as a single IPv6 netblock in the formats allowed by
@@ -702,45 +1120,11 @@ fn parse_netblock_v6(line: &str, fmt: InputFormat) -> Option<NetblockV6> {
     }
 }
 
-/// Convert an arbitrary IPv6 range [start, end] into the minimal set of CIDR prefixes.
-fn range_to_prefixes_v6(start: u128, end: u128) -> Vec<NetblockV6> {
-    let mut prefixes = Vec::new();
-    let mut cur = start;
-
-    while cur <= end {
-        // Find how many trailing zero bits `cur` has — this limits alignment
-        let trailing = if cur == 0 { 128 } else { cur.trailing_zeros() };
-
-        // Find the largest block size (power of 2) that fits within [cur, end]
-        let max_size_bits = if end - cur == u128::MAX { 128 } else { (end - cur + 1).ilog2() };
-
-        let bits = std::cmp::min(trailing, max_size_bits);
-        let prefix_len = 128 - bits as u8;
-
-        prefixes.push(NetblockV6::new(Ipv6Addr::from(cur), prefix_len));
-
-        // A /0 covers the entire space in one block; computing block_size below
-        // as `1u128 << 128` would overflow the shift, so stop once it is emitted.
-        if bits >= 128 {
-            break;
-        }
-
-        // Advance past this block
-        let block_size: u128 = 1u128 << bits;
-        match cur.checked_add(block_size) {
-            Some(next) => cur = next,
-            None => break, // We've covered through ffff:...:ffff
-        }
-    }
-
-    prefixes
-}
-
 /// Parse an IPv6 range line of the form "addr1-addr2"
 fn parse_range_v6(s: &str) -> Option<(u128, u128)> {
     let (start_str, end_str) = s.split_once('-')?;
-    let start = Ipv6Addr::from_str(start_str.trim()).ok()?;
-    let end = Ipv6Addr::from_str(end_str.trim()).ok()?;
+    let start = parse_ipv6_fast(trim_ws(start_str))?;
+    let end = parse_ipv6_fast(trim_ws(end_str))?;
     let start_u128 = u128::from(start);
     let end_u128 = u128::from(end);
     if start_u128 > end_u128 {
@@ -772,10 +1156,13 @@ fn dedup_contained<T: Aggregateable>(mut netblocks: Vec<T>) -> Vec<T> {
 
     netblocks.sort_unstable();
 
-    let mut deduped = Vec::with_capacity(netblocks.len());
-    let mut prev = netblocks[0];
+    let mut iter = netblocks.into_iter();
+    let Some(mut prev) = iter.next() else {
+        return Vec::new();
+    };
+    let mut deduped = Vec::with_capacity(iter.len() + 1);
 
-    for &current in &netblocks[1..] {
+    for current in iter {
         if !prev.contains(&current) {
             deduped.push(prev);
             prev = current;
@@ -794,186 +1181,96 @@ fn normalize_netblocks<T: Aggregateable>(netblocks: Vec<T>) -> Vec<T> {
     dedup_contained(netblocks)
 }
 
+/// Merge an iterator of inclusive `(start, end)` ranges sorted by `start` into
+/// sorted, strictly non-adjacent disjoint `RangeInclusive<T>` intervals.
+struct MergedSortedRanges<T> {
+    iter: std::vec::IntoIter<(T, T)>,
+    current: Option<(T, T)>,
+}
+
+impl<T: Integer> Iterator for MergedSortedRanges<T> {
+    type Item = RangeInclusive<T>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (cur_start, mut cur_end) = self.current.take().or_else(|| self.iter.next())?;
+        for (next_start, next_end) in self.iter.by_ref() {
+            // Merge overlapping or immediately adjacent intervals without overflowing T::max_value().
+            if next_start <= cur_end
+                || (cur_end < T::max_value() && next_start == cur_end.add_one())
+            {
+                if next_end > cur_end {
+                    cur_end = next_end;
+                }
+            } else {
+                self.current = Some((next_start, next_end));
+                return Some(cur_start..=cur_end);
+            }
+        }
+        Some(cur_start..=cur_end)
+    }
+}
+
+impl<T: Integer> std::iter::FusedIterator for MergedSortedRanges<T> {}
+
+/// Build a `RangeSetBlaze` from an arbitrary sequence of netblocks.
+///
+/// Sorts compact `(start, end)` pairs in place with `sort_unstable_by_key` and
+/// bulk-loads the resulting sorted, disjoint intervals into `RangeSetBlaze`.
+fn build_range_set<T: Aggregateable>(
+    netblocks: impl IntoIterator<Item = T>,
+) -> RangeSetBlaze<T::Addr> {
+    let mut ranges: Vec<(T::Addr, T::Addr)> =
+        netblocks.into_iter().map(T::to_range_endpoints).collect();
+    if ranges.is_empty() {
+        return RangeSetBlaze::new();
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    let merged = MergedSortedRanges { iter: ranges.into_iter(), current: None };
+    RangeSetBlaze::from_sorted_disjoint(CheckSortedDisjoint::new(merged))
+}
+
+/// Decompose a sorted, disjoint range iterator into its unique minimal CIDR list.
+fn sorted_ranges_to_netblocks<T: Aggregateable>(
+    ranges: impl Iterator<Item = RangeInclusive<T::Addr>>,
+) -> Vec<T> {
+    let mut out = Vec::new();
+    for range in ranges {
+        out.extend(T::range_prefixes(*range.start(), *range.end()));
+    }
+    out
+}
+
 /// Merge netblocks until no more merges are possible.
 fn aggregate_netblocks<T: Aggregateable>(netblocks: Vec<T>) -> Vec<T> {
     if netblocks.len() <= 1 {
         return dedup_contained(netblocks);
     }
-
-    // First pass: sort and remove contained netblocks
-    let mut deduped = dedup_contained(netblocks);
-
-    // Second pass: iteratively aggregate siblings.
-    //
-    // `scratch` is allocated once, before the loop, and reused as the output
-    // buffer of every pass: `clear()` keeps its capacity, and the swap below
-    // hands the previous pass's buffer back to be reused next time. Only two
-    // buffers are ever allocated no matter how many passes are needed.
-    let mut scratch: Vec<T> = Vec::with_capacity(deduped.len());
-
-    loop {
-        scratch.clear();
-        let mut changed = false;
-        let mut i = 0;
-
-        while i < deduped.len() {
-            let current = deduped[i];
-
-            // Try to aggregate with next element
-            if i + 1 < deduped.len()
-                && let Some(aggregated) = current.aggregate(&deduped[i + 1])
-            {
-                scratch.push(aggregated);
-                changed = true;
-                i += 2; // Skip both elements
-                continue;
-            }
-
-            scratch.push(current);
-            i += 1;
-        }
-
-        if !changed {
-            return scratch;
-        }
-
-        // Swap for the next pass: `deduped` becomes this pass's output and the
-        // now-stale buffer becomes the scratch space, so neither reallocates.
-        std::mem::swap(&mut deduped, &mut scratch);
-
-        // Re-sort only if we made changes
-        deduped.sort_unstable();
-    }
+    let set = build_range_set(netblocks);
+    sorted_ranges_to_netblocks(set.into_ranges())
 }
 
 // ---------------------------------------------------------------------------
-// Set operations — generic for both address families
+// Set operations — backed by RangeSetBlaze
 // ---------------------------------------------------------------------------
 
-/// Return true if the two netblocks share at least one address. Two CIDR
-/// blocks are either disjoint or one contains the other, so overlap is the
-/// same as containment in either direction.
-#[inline]
-fn overlaps<T: Aggregateable>(a: &T, b: &T) -> bool {
-    a.contains(b) || b.contains(a)
+/// Subtract `excludes` from `main` in a single linear pass over sorted disjoint ranges.
+fn subtract_range_sets<T: Integer>(
+    main: RangeSetBlaze<T>,
+    excludes: RangeSetBlaze<T>,
+) -> RangeSetBlaze<T> {
+    if main.is_empty() || excludes.is_empty() {
+        return main;
+    }
+    RangeSetBlaze::from_sorted_disjoint(main.into_ranges() - excludes.into_ranges())
 }
 
-/// Return true if `a` lies entirely before `b` in the address space.
-/// For disjoint blocks the derived sort order (network, then prefix length)
-/// matches address order, so a plain comparison is enough.
-#[inline]
-fn ends_before<T: Aggregateable>(a: &T, b: &T) -> bool {
-    !overlaps(a, b) && a < b
-}
-
-/// Return true if `a` lies entirely after `b` in the address space.
-#[inline]
-fn starts_after<T: Aggregateable>(a: &T, b: &T) -> bool {
-    !overlaps(a, b) && a > b
-}
-
-/// Remove a single netblock from `block`, returning the remaining fragments.
-/// Recursively splits `block` until the excluded region is carved out.
-fn subtract_single<T: Aggregateable>(block: T, excl: &T) -> Vec<T> {
-    if excl.contains(&block) {
-        // Entire block is excluded
-        return vec![];
+/// Intersect two `RangeSetBlaze` sets in a single linear pass over sorted disjoint ranges.
+fn intersect_range_sets<T: Integer>(a: RangeSetBlaze<T>, b: RangeSetBlaze<T>) -> RangeSetBlaze<T> {
+    if a.is_empty() || b.is_empty() {
+        return RangeSetBlaze::new();
     }
-    if !block.contains(excl) {
-        // No overlap at all
-        return vec![block];
-    }
-    // block contains excl — split into halves and recurse
-    let (left, right) = block.split_halves().expect("block must be larger than excl");
-    let mut result = subtract_single(left, excl);
-    result.extend(subtract_single(right, excl));
-    result
-}
-
-/// Subtract all `excludes` from `blocks`, returning the remaining netblocks.
-///
-/// Both arguments must be sorted and pairwise disjoint (i.e. the output of
-/// `aggregate_netblocks`), which lets this walk the two lists in parallel
-/// instead of rescanning every exclude for every block. `cursor` only ever
-/// moves forward, past excludes that end before the current block starts, and
-/// those can never overlap a later block either since `blocks` is sorted.
-fn subtract_set<T: Aggregateable>(blocks: Vec<T>, excludes: &[T]) -> Vec<T> {
-    if blocks.is_empty() || excludes.is_empty() {
-        return blocks;
-    }
-
-    let mut result = Vec::with_capacity(blocks.len());
-    let mut cursor = 0usize;
-    // Surviving fragments of the block being processed; reused across blocks.
-    let mut pieces: Vec<T> = Vec::new();
-    let mut carved: Vec<T> = Vec::new();
-
-    for block in blocks {
-        // Skip excludes that are done with: they end before this block starts.
-        while cursor < excludes.len() && ends_before(&excludes[cursor], &block) {
-            cursor += 1;
-        }
-
-        pieces.clear();
-        pieces.push(block);
-
-        // Carve out every exclude overlapping this block. `cursor` itself is
-        // not advanced here: one exclude can cover several consecutive blocks,
-        // so it must stay visible to the next iteration.
-        let mut i = cursor;
-        while i < excludes.len() && !pieces.is_empty() {
-            let excl = excludes[i];
-            if starts_after(&excl, &block) {
-                break; // this and every later exclude are past the block
-            }
-            carved.clear();
-            for piece in pieces.drain(..) {
-                carved.extend(subtract_single(piece, &excl));
-            }
-            std::mem::swap(&mut pieces, &mut carved);
-            i += 1;
-        }
-
-        result.extend(pieces.iter().copied());
-    }
-
-    // Re-aggregate to merge any newly-adjacent siblings
-    aggregate_netblocks(result)
-}
-
-/// Intersect two sets of netblocks, keeping only the overlapping regions.
-///
-/// Both arguments must be sorted and pairwise disjoint (i.e. the output of
-/// `aggregate_netblocks`). Because two CIDR blocks either nest or are
-/// disjoint, the intersection of an overlapping pair is simply the smaller of
-/// the two, and the lists can be merged in one linear pass.
-fn intersect_sets<T: Aggregateable>(a: &[T], b: &[T]) -> Vec<T> {
-    let mut result = Vec::new();
-    let mut i = 0;
-    let mut j = 0;
-
-    while i < a.len() && j < b.len() {
-        let x = a[i];
-        let y = b[j];
-
-        if x.contains(&y) {
-            // y is the intersection; x may still contain further b entries
-            result.push(y);
-            j += 1;
-        } else if y.contains(&x) {
-            // x is the intersection; y may still contain further a entries
-            result.push(x);
-            i += 1;
-        } else if x < y {
-            // Disjoint and x comes first, so x cannot meet any later b entry
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-
-    // Re-aggregate to merge siblings that became adjacent
-    aggregate_netblocks(result)
+    RangeSetBlaze::from_sorted_disjoint(a.into_ranges() & b.into_ranges())
 }
 
 /// Compare two sorted, deduplicated lists and write differences to `out`.
@@ -987,31 +1284,41 @@ fn diff_sorted<T: Aggregateable>(
     out: &mut impl Write,
 ) -> io::Result<usize> {
     let mut diffs = 0;
-    let mut i = 0;
-    let mut j = 0;
-    while i < old.len() && j < new.len() {
-        if old[i] == new[j] {
-            i += 1;
-            j += 1;
-        } else if old[i] < new[j] {
-            writeln!(out, "- {}", format_block(&old[i], fmt))?;
-            diffs += 1;
-            i += 1;
-        } else {
-            writeln!(out, "+ {}", format_block(&new[j], fmt))?;
-            diffs += 1;
-            j += 1;
+    let mut old_iter = old.iter().peekable();
+    let mut new_iter = new.iter().peekable();
+    while let (Some(&o), Some(&n)) = (old_iter.peek(), new_iter.peek()) {
+        match o.cmp(n) {
+            std::cmp::Ordering::Equal => {
+                old_iter.next();
+                new_iter.next();
+            }
+            std::cmp::Ordering::Less => {
+                out.write_all(b"- ")?;
+                o.write_formatted(fmt, out)?;
+                out.write_all(b"\n")?;
+                diffs += 1;
+                old_iter.next();
+            }
+            std::cmp::Ordering::Greater => {
+                out.write_all(b"+ ")?;
+                n.write_formatted(fmt, out)?;
+                out.write_all(b"\n")?;
+                diffs += 1;
+                new_iter.next();
+            }
         }
     }
-    while i < old.len() {
-        writeln!(out, "- {}", format_block(&old[i], fmt))?;
+    for o in old_iter {
+        out.write_all(b"- ")?;
+        o.write_formatted(fmt, out)?;
+        out.write_all(b"\n")?;
         diffs += 1;
-        i += 1;
     }
-    while j < new.len() {
-        writeln!(out, "+ {}", format_block(&new[j], fmt))?;
+    for n in new_iter {
+        out.write_all(b"+ ")?;
+        n.write_formatted(fmt, out)?;
+        out.write_all(b"\n")?;
         diffs += 1;
-        j += 1;
     }
     Ok(diffs)
 }
@@ -1021,28 +1328,26 @@ fn diff_sorted<T: Aggregateable>(
 fn diff_collect<T: Aggregateable>(old: &[T], new: &[T]) -> (Vec<T>, Vec<T>) {
     let mut removed = Vec::new();
     let mut added = Vec::new();
-    let mut i = 0;
-    let mut j = 0;
-    while i < old.len() && j < new.len() {
-        if old[i] == new[j] {
-            i += 1;
-            j += 1;
-        } else if old[i] < new[j] {
-            removed.push(old[i]);
-            i += 1;
-        } else {
-            added.push(new[j]);
-            j += 1;
+    let mut old_iter = old.iter().peekable();
+    let mut new_iter = new.iter().peekable();
+    while let (Some(&o), Some(&n)) = (old_iter.peek(), new_iter.peek()) {
+        match o.cmp(n) {
+            std::cmp::Ordering::Equal => {
+                old_iter.next();
+                new_iter.next();
+            }
+            std::cmp::Ordering::Less => {
+                removed.push(*o);
+                old_iter.next();
+            }
+            std::cmp::Ordering::Greater => {
+                added.push(*n);
+                new_iter.next();
+            }
         }
     }
-    while i < old.len() {
-        removed.push(old[i]);
-        i += 1;
-    }
-    while j < new.len() {
-        added.push(new[j]);
-        j += 1;
-    }
+    removed.extend(old_iter.copied());
+    added.extend(new_iter.copied());
     (removed, added)
 }
 
@@ -1083,58 +1388,110 @@ fn format_blocks<T: Aggregateable>(blocks: &[T], fmt: OutputFormat) -> Vec<Strin
     }
 
     let mut out = Vec::new();
-    if blocks.is_empty() {
+    let Some((first, rest)) = blocks.split_first() else {
         return out;
-    }
-    let mut range_start = blocks[0].display_start();
-    let mut range_end = blocks[0].display_end();
-    for pair in blocks.windows(2) {
-        if pair[0].is_contiguous_with(&pair[1]) {
+    };
+    let mut prev = first;
+    let mut range_start = first.display_start();
+    let mut range_end = first.display_end();
+    for cur in rest {
+        if prev.is_contiguous_with(cur) {
             // Extend the current range
-            range_end = pair[1].display_end();
+            range_end = cur.display_end();
         } else {
             // Emit the completed range and start a new one
             out.push(format!("{}-{}", range_start, range_end));
-            range_start = pair[1].display_start();
-            range_end = pair[1].display_end();
+            range_start = cur.display_start();
+            range_end = cur.display_end();
         }
+        prev = cur;
     }
     // Emit the final range
     out.push(format!("{}-{}", range_start, range_end));
     out
 }
 
-/// Write pre-rendered output lines to `out`.
-/// Write errors are propagated so a truncated result cannot be mistaken for a
-/// successful run.
-fn write_lines(lines: &[String], out: &mut impl Write) -> io::Result<()> {
-    for line in lines {
-        writeln!(out, "{}", line)?;
-    }
-    Ok(())
-}
-
-/// Sum address counts across all netblocks, returning an exact decimal string.
-/// Counts are accumulated in u128; the only total that does not fit is the
-/// whole IPv6 space (2^128 = u128::MAX + 1), which is reported as such.
-fn total_addresses_string<T: Aggregateable>(blocks: &[T]) -> String {
-    // 2^128 in decimal (u128::MAX + 1); the single value that overflows u128.
-    const FULL_IPV6_SPACE: &str = "340282366920938463463374607431768211456";
-
-    let mut sum: u128 = 0;
-    for b in blocks {
-        match b.address_count() {
-            // None marks the IPv6 /0 block, whose count is exactly 2^128.
-            None => return FULL_IPV6_SPACE.to_string(),
-            Some(c) => match sum.checked_add(c) {
-                Some(s) => sum = s,
-                // Non-overlapping blocks total at most 2^128; overflowing u128
-                // therefore means the sum is exactly 2^128.
-                None => return FULL_IPV6_SPACE.to_string(),
-            },
+/// Stream aggregated ranges directly to `out` in `fmt`, returning the number of
+/// emitted lines (merged contiguous ranges in `OutputFormat::Range`, minimal
+/// CIDR prefixes otherwise). Write errors are propagated so a truncated result
+/// cannot be mistaken for a successful run.
+fn write_range_set<T: Aggregateable>(
+    set: &RangeSetBlaze<T::Addr>,
+    fmt: OutputFormat,
+    out: &mut impl Write,
+) -> io::Result<usize> {
+    let mut count = 0usize;
+    if fmt == OutputFormat::Range {
+        for range in set.ranges() {
+            T::write_range(*range.start(), *range.end(), out)?;
+            out.write_all(b"\n")?;
+            count += 1;
+        }
+    } else {
+        for range in set.ranges() {
+            for nb in T::range_prefixes(*range.start(), *range.end()) {
+                nb.write_formatted(fmt, out)?;
+                out.write_all(b"\n")?;
+                count += 1;
+            }
         }
     }
-    sum.to_string()
+    Ok(count)
+}
+
+/// Return the exact number of IPv4 addresses covered by `set` as a decimal string.
+fn total_addresses_v4(set: &RangeSetBlaze<u32>) -> String {
+    set.len().to_string()
+}
+
+/// Return the exact number of IPv6 addresses covered by `set` as a decimal string.
+/// `UIntPlusOne::MaxPlusOne` represents the full `/0` space (2^128).
+fn total_addresses_v6(set: &RangeSetBlaze<u128>) -> String {
+    match set.len() {
+        UIntPlusOne::UInt(n) => n.to_string(),
+        UIntPlusOne::MaxPlusOne => FULL_IPV6_SPACE.to_string(),
+    }
+}
+
+/// Stream a `"key": [ ... ]` JSON array member from a `RangeSetBlaze` directly
+/// into `out`, returning the number of emitted entries.
+fn write_json_range_set_member<T: Aggregateable>(
+    key: &str,
+    set: &RangeSetBlaze<T::Addr>,
+    fmt: OutputFormat,
+    out: &mut impl Write,
+) -> io::Result<usize> {
+    if set.is_empty() {
+        write!(out, "  \"{}\": []", json_escape(key))?;
+        return Ok(0);
+    }
+    writeln!(out, "  \"{}\": [", json_escape(key))?;
+    let mut count = 0usize;
+    if fmt == OutputFormat::Range {
+        for range in set.ranges() {
+            if count > 0 {
+                out.write_all(b",\n")?;
+            }
+            out.write_all(b"    \"")?;
+            T::write_range(*range.start(), *range.end(), out)?;
+            out.write_all(b"\"")?;
+            count += 1;
+        }
+    } else {
+        for range in set.ranges() {
+            for nb in T::range_prefixes(*range.start(), *range.end()) {
+                if count > 0 {
+                    out.write_all(b",\n")?;
+                }
+                out.write_all(b"    \"")?;
+                nb.write_formatted(fmt, out)?;
+                out.write_all(b"\"")?;
+                count += 1;
+            }
+        }
+    }
+    out.write_all(b"\n  ]")?;
+    Ok(count)
 }
 
 // ---------------------------------------------------------------------------
@@ -1275,20 +1632,20 @@ fn parse_delimiter(s: &str) -> Result<char, String> {
     } else {
         // Must be exactly one Unicode scalar value (one grapheme cluster of one code point)
         let graphemes: Vec<&str> = s.graphemes(true).collect();
-        if graphemes.len() != 1 {
+        let [grapheme] = graphemes.as_slice() else {
             return Err(format!(
                 "delimiter must be a single character, got {} grapheme cluster(s): {:?}",
                 graphemes.len(),
                 s
             ));
-        }
-        let mut chars = graphemes[0].chars();
+        };
+        let mut chars = grapheme.chars();
         let ch = chars.next().ok_or_else(|| "empty delimiter".to_string())?;
         if chars.next().is_some() {
             return Err(format!(
                 "delimiter must be a single code point, \
                  {:?} is a multi-code-point grapheme cluster",
-                graphemes[0]
+                grapheme
             ));
         }
         // Same guard for a literal newline passed on the command line.
@@ -1358,8 +1715,11 @@ fn strip_bom_reader(mut reader: Box<dyn io::Read>) -> io::Result<Box<dyn io::Rea
     let mut head_bytes = [0u8; 3];
     let mut n = 0;
     // Read up to the 3 BOM bytes; the stream may legitimately be shorter.
-    while n < head_bytes.len() {
-        match reader.read(&mut head_bytes[n..]) {
+    while let Some(dst) = head_bytes.get_mut(n..) {
+        if dst.is_empty() {
+            break;
+        }
+        match reader.read(dst) {
             Ok(0) => break, // end of stream
             Ok(m) => n += m,
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1369,7 +1729,7 @@ fn strip_bom_reader(mut reader: Box<dyn io::Read>) -> io::Result<Box<dyn io::Rea
     let head = if n == 3 && head_bytes == [0xEF, 0xBB, 0xBF] {
         Vec::new() // BOM recognized: drop all three bytes
     } else {
-        head_bytes[..n].to_vec()
+        head_bytes.get(..n).unwrap_or(&head_bytes).to_vec()
     };
     Ok(Box::new(io::Cursor::new(head).chain(reader)))
 }
@@ -1392,53 +1752,21 @@ fn read_netblocks_csv(
     // and the first row's first field are not misparsed.
     let reader = strip_bom_reader(reader)?;
 
-    match csv_opts {
+    let (mut rdr, col_index) = match csv_opts {
         CsvOptions::ByNumber(idx) => {
-            let col_index = *idx;
-            let mut rdr =
-                csv::ReaderBuilder::new().has_headers(false).flexible(flexible).from_reader(reader);
-
-            for row_result in rdr.records() {
-                let record = match row_result {
-                    Ok(r) => r,
-                    Err(e) => {
-                        // csv::Error can be an I/O error, a UTF-8 error, or a parse error
-                        match e.kind() {
-                            csv::ErrorKind::Io(_) => return Err(e.into()),
-                            csv::ErrorKind::Utf8 { .. } => result.utf8_invalid_lines += 1,
-                            _ => result.invalid_lines += 1,
-                        }
-                        continue;
-                    }
-                };
-                result.total_lines += 1;
-
-                if let Some(field_val) = record.get(col_index) {
-                    let trimmed = field_val.trim();
-                    if !trimmed.is_empty() {
-                        let parsed = process_line(
-                            trimmed,
-                            input_fmt,
-                            ignore_invalid,
-                            accept_v4,
-                            accept_v6,
-                            &mut result.v4,
-                            &mut result.v6,
-                        );
-                        if !parsed {
-                            result.invalid_lines += 1;
-                        }
-                    } else {
-                        result.invalid_lines += 1;
-                    }
-                } else {
-                    result.invalid_lines += 1;
-                }
-            }
+            let rdr = csv::ReaderBuilder::new()
+                .has_headers(false)
+                .flexible(flexible)
+                .buffer_capacity(IO_BUF_CAPACITY)
+                .from_reader(reader);
+            (rdr, *idx)
         }
         CsvOptions::ByName(name) => {
-            let mut rdr =
-                csv::ReaderBuilder::new().has_headers(true).flexible(flexible).from_reader(reader);
+            let mut rdr = csv::ReaderBuilder::new()
+                .has_headers(true)
+                .flexible(flexible)
+                .buffer_capacity(IO_BUF_CAPACITY)
+                .from_reader(reader);
 
             // Find the column index from the header row
             let headers = rdr.headers()?.clone();
@@ -1450,43 +1778,48 @@ fn read_netblocks_csv(
                         headers.iter().map(|h| format!("{:?}", h)).collect::<Vec<_>>().join(", ")
                     )
                 })?;
+            (rdr, col_index)
+        }
+    };
 
-            for row_result in rdr.records() {
-                let record = match row_result {
-                    Ok(r) => r,
-                    Err(e) => {
-                        match e.kind() {
-                            csv::ErrorKind::Io(_) => return Err(e.into()),
-                            csv::ErrorKind::Utf8 { .. } => result.utf8_invalid_lines += 1,
-                            _ => result.invalid_lines += 1,
-                        }
-                        continue;
-                    }
-                };
-                result.total_lines += 1;
+    // Reuse a single StringRecord buffer across all rows to avoid per-row allocations.
+    let mut record = csv::StringRecord::new();
+    loop {
+        match rdr.read_record(&mut record) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                // csv::Error can be an I/O error, a UTF-8 error, or a parse error
+                match e.kind() {
+                    csv::ErrorKind::Io(_) => return Err(e.into()),
+                    csv::ErrorKind::Utf8 { .. } => result.utf8_invalid_lines += 1,
+                    _ => result.invalid_lines += 1,
+                }
+                continue;
+            }
+        }
+        result.total_lines += 1;
 
-                if let Some(field_val) = record.get(col_index) {
-                    let trimmed = field_val.trim();
-                    if !trimmed.is_empty() {
-                        let parsed = process_line(
-                            trimmed,
-                            input_fmt,
-                            ignore_invalid,
-                            accept_v4,
-                            accept_v6,
-                            &mut result.v4,
-                            &mut result.v6,
-                        );
-                        if !parsed {
-                            result.invalid_lines += 1;
-                        }
-                    } else {
-                        result.invalid_lines += 1;
-                    }
-                } else {
+        if let Some(field_val) = record.get(col_index) {
+            let trimmed = field_val.trim();
+            if !trimmed.is_empty() {
+                let parsed = process_line(
+                    trimmed,
+                    input_fmt,
+                    ignore_invalid,
+                    accept_v4,
+                    accept_v6,
+                    &mut result.v4,
+                    &mut result.v6,
+                );
+                if !parsed {
                     result.invalid_lines += 1;
                 }
+            } else {
+                result.invalid_lines += 1;
             }
+        } else {
+            result.invalid_lines += 1;
         }
     }
 
@@ -1589,31 +1922,35 @@ fn process_line(
     v4: &mut Vec<NetblockV4>,
     v6: &mut Vec<NetblockV6>,
 ) -> bool {
+    // IPv4 never contains ':' and IPv6 always contains ':'; use that to avoid
+    // attempting the wrong family's parser in mixed v4+v6 mode.
+    let try_v4 = accept_v4 && (!accept_v6 || !line.as_bytes().contains(&b':'));
+    let try_v6 = accept_v6 && (!accept_v4 || line.as_bytes().contains(&b':'));
+
     // Ranges expand into several netblocks, so they are handled separately.
     // A range always contains '-', which no other accepted form does, so
     // trying it first is unambiguous even in InputFormat::Any.
     if matches!(input_fmt, InputFormat::Range | InputFormat::Any) {
-        // Try IPv4 range first (dotted-decimal never contains ':')
-        if accept_v4 && let Some((start, end)) = parse_range_v4(line) {
-            v4.extend(range_to_prefixes_v4(start, end));
+        if try_v4 && let Some((start, end)) = parse_range_v4(line) {
+            v4.extend(PrefixesV4::new(start, end));
             return true;
         }
-        if accept_v6 && let Some((start, end)) = parse_range_v6(line) {
-            v6.extend(range_to_prefixes_v6(start, end));
+        if try_v6 && let Some((start, end)) = parse_range_v6(line) {
+            v6.extend(PrefixesV6::new(start, end));
             return true;
         }
     }
 
     // Single netblock: CIDR prefix, bare address or network/netmask,
-    // depending on input_fmt. IPv4 is tried first.
-    if accept_v4
+    // depending on input_fmt.
+    if try_v4
         && let Some(nb) = parse_netblock_v4(line, input_fmt)
         && (!ignore_invalid || nb.is_canonical())
     {
         v4.push(NetblockV4::new(nb.network, nb.prefix_len));
         return true;
     }
-    if accept_v6
+    if try_v6
         && let Some(nb) = parse_netblock_v6(line, input_fmt)
         && (!ignore_invalid || nb.is_canonical())
     {
@@ -1623,7 +1960,101 @@ fn process_line(
     false
 }
 
+/// Process one raw line slice (without requiring a per-line copy), counting
+/// invalid UTF-8 and invalid netblocks identically in plain and field modes.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn handle_raw_line(
+    raw: &[u8],
+    input_fmt: InputFormat,
+    ignore_invalid: bool,
+    accept_v4: bool,
+    accept_v6: bool,
+    single_pos_field: Option<(char, usize)>,
+    field_opts: Option<&FieldOptions>,
+    result: &mut ParseResult,
+) {
+    let line_str = match std::str::from_utf8(raw) {
+        Ok(s) => s,
+        Err(_) => {
+            // Invalid UTF-8: skip the line and count it
+            result.utf8_invalid_lines += 1;
+            return;
+        }
+    };
+    // Note: the whole line is trimmed before splitting, so when the
+    // delimiter itself is whitespace, leading/trailing delimiter
+    // characters are removed and field numbering differs from cut(1),
+    // which would see empty fields at the start/end of the line.
+    let line = trim_ws(line_str);
+    if line.is_empty() {
+        return;
+    }
+    result.total_lines += 1;
+
+    if let Some((delim, idx)) = single_pos_field {
+        let parsed = line.split(delim).nth(idx).map(trim_ws).filter(|s| !s.is_empty()).is_some_and(
+            |field_val| {
+                process_line(
+                    field_val,
+                    input_fmt,
+                    ignore_invalid,
+                    accept_v4,
+                    accept_v6,
+                    &mut result.v4,
+                    &mut result.v6,
+                )
+            },
+        );
+        if !parsed {
+            result.invalid_lines += 1;
+        }
+    } else if let Some(fopts) = field_opts {
+        let parts: Vec<&str> = line.split(fopts.delimiter).collect();
+        let mut any_parsed = false;
+
+        for &field_num in &fopts.fields {
+            if let Some(field_val) = extract_field(&parts, field_num) {
+                let trimmed = trim_ws(field_val);
+                if !trimmed.is_empty()
+                    && process_line(
+                        trimmed,
+                        input_fmt,
+                        ignore_invalid,
+                        accept_v4,
+                        accept_v6,
+                        &mut result.v4,
+                        &mut result.v6,
+                    )
+                {
+                    any_parsed = true;
+                }
+            }
+        }
+
+        if !any_parsed {
+            result.invalid_lines += 1;
+        }
+    } else {
+        let parsed = process_line(
+            line,
+            input_fmt,
+            ignore_invalid,
+            accept_v4,
+            accept_v6,
+            &mut result.v4,
+            &mut result.v6,
+        );
+        if !parsed {
+            result.invalid_lines += 1;
+        }
+    }
+}
+
 /// Read netblocks from a `BufRead` source, tracking line counts.
+/// Scans lines directly inside `reader`'s buffer to avoid per-line copies,
+/// falling back to a reusable scratch buffer only for lines spanning buffer
+/// boundaries (and for the first line, to handle short reads before a BOM).
 fn read_netblocks(
     reader: &mut dyn BufRead,
     input_fmt: InputFormat,
@@ -1633,101 +2064,99 @@ fn read_netblocks(
     field_opts: Option<&FieldOptions>,
 ) -> Result<ParseResult, Box<dyn Error>> {
     let mut result = ParseResult::new();
-    let mut buf = Vec::new();
+    let mut carry = Vec::with_capacity(256);
 
     // UTF-8 BOM (U+FEFF) that some input files start with.
     const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
-    let mut first_line = true;
 
-    // Read lines as raw bytes to handle non-UTF8 content
-    loop {
-        buf.clear();
-        let bytes_read = reader.read_until(b'\n', &mut buf)?;
+    // Fast path for a single positive field index: avoids allocating a Vec<&str> per line.
+    let single_pos_field = field_opts.and_then(|fopts| match fopts.fields.as_slice() {
+        &[f] if f > 0 => Some((fopts.delimiter, usize::try_from(f - 1).ok()?)),
+        _ => None,
+    });
+
+    // Read the first line via read_until so short reads never split the 3-byte BOM.
+    {
+        let bytes_read = reader.read_until(b'\n', &mut carry)?;
         if bytes_read == 0 {
-            break; // End of input
+            return Ok(result);
+        }
+        let line_slice = carry.strip_prefix(&BOM).unwrap_or(&carry);
+        handle_raw_line(
+            line_slice,
+            input_fmt,
+            ignore_invalid,
+            accept_v4,
+            accept_v6,
+            single_pos_field,
+            field_opts,
+            &mut result,
+        );
+        carry.clear();
+    }
+
+    // Stream remaining lines directly from the BufRead internal buffer.
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if available.is_empty() {
+            if !carry.is_empty() {
+                handle_raw_line(
+                    &carry,
+                    input_fmt,
+                    ignore_invalid,
+                    accept_v4,
+                    accept_v6,
+                    single_pos_field,
+                    field_opts,
+                    &mut result,
+                );
+                carry.clear();
+            }
+            break;
         }
 
-        if first_line {
-            first_line = false;
-            if buf.starts_with(&BOM) {
-                buf.drain(..BOM.len());
+        let len = available.len();
+        let mut rem = available;
+        while !rem.is_empty() {
+            if let Some(nl) = rem.iter().position(|&b| b == b'\n') {
+                let (line, after_nl) = rem.split_at_checked(nl).unwrap_or((rem, &[]));
+                if carry.is_empty() {
+                    handle_raw_line(
+                        line,
+                        input_fmt,
+                        ignore_invalid,
+                        accept_v4,
+                        accept_v6,
+                        single_pos_field,
+                        field_opts,
+                        &mut result,
+                    );
+                } else {
+                    carry.extend_from_slice(line);
+                    handle_raw_line(
+                        &carry,
+                        input_fmt,
+                        ignore_invalid,
+                        accept_v4,
+                        accept_v6,
+                        single_pos_field,
+                        field_opts,
+                        &mut result,
+                    );
+                    carry.clear();
+                }
+                rem = after_nl.split_first().map_or(&[], |(_, rest)| rest);
+            } else {
+                // Partial line at the end of the buffer; carry it into the next refill.
+                carry.extend_from_slice(rem);
+                break;
             }
         }
-
-        if let Some(fopts) = field_opts {
-            // Delimiter/fields mode: strict UTF-8 validation
-            let line_str = match std::str::from_utf8(&buf) {
-                Ok(s) => s,
-                Err(_) => {
-                    // Invalid UTF-8: skip and count as utf8 error
-                    result.utf8_invalid_lines += 1;
-                    continue;
-                }
-            };
-            // Note: the whole line is trimmed before splitting, so when the
-            // delimiter itself is whitespace, leading/trailing delimiter
-            // characters are removed and field numbering differs from cut(1),
-            // which would see empty fields at the start/end of the line.
-            let line = line_str.trim();
-            if line.is_empty() {
-                continue;
-            }
-            result.total_lines += 1;
-
-            let parts: Vec<&str> = line.split(fopts.delimiter).collect();
-            let mut any_parsed = false;
-
-            for &field_num in &fopts.fields {
-                if let Some(field_val) = extract_field(&parts, field_num) {
-                    let trimmed = field_val.trim();
-                    if !trimmed.is_empty() {
-                        let parsed = process_line(
-                            trimmed,
-                            input_fmt,
-                            ignore_invalid,
-                            accept_v4,
-                            accept_v6,
-                            &mut result.v4,
-                            &mut result.v6,
-                        );
-                        if parsed {
-                            any_parsed = true;
-                        }
-                    }
-                }
-            }
-
-            if !any_parsed {
-                result.invalid_lines += 1;
-            }
-        } else {
-            // Original mode: no delimiter/fields
-
-            match std::str::from_utf8(&buf) {
-                Ok(line_str) => {
-                    let line = line_str.trim();
-                    if !line.is_empty() {
-                        result.total_lines += 1;
-                        let parsed = process_line(
-                            line,
-                            input_fmt,
-                            ignore_invalid,
-                            accept_v4,
-                            accept_v6,
-                            &mut result.v4,
-                            &mut result.v6,
-                        );
-                        if !parsed {
-                            result.invalid_lines += 1;
-                        }
-                    }
-                }
-                Err(_) => {
-                    // Invalid UTF-8: skip the line but count it
-                    result.utf8_invalid_lines += 1;
-                }
-            }
-        }
+        reader.consume(len);
     }
 
     Ok(result)
@@ -1744,7 +2173,7 @@ fn read_netblocks_from_file(
 ) -> Result<ParseResult, Box<dyn Error>> {
     // Include the file name in open and read errors for a readable message
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {}", path, e))?;
-    let mut reader = io::BufReader::new(file);
+    let mut reader = io::BufReader::with_capacity(IO_BUF_CAPACITY, file);
     read_netblocks(&mut reader, input_fmt, ignore_invalid, accept_v4, accept_v6, field_opts)
         .map_err(|e| format!("{}: {}", path, e).into())
 }
@@ -1753,10 +2182,15 @@ fn read_netblocks_from_file(
 // Main
 // ---------------------------------------------------------------------------
 
-/// Print a validation error and terminate with `code`.
-fn fail(code: u8, msg: &str) -> ! {
+/// Print a validation error and return the corresponding `ExitCode`.
+fn fail(code: u8, msg: &str) -> ExitCode {
     eprintln!("error: {}", msg);
-    std::process::exit(code as i32)
+    ExitCode::from(code)
+}
+
+/// Return true if `err` is an `io::Error` with `ErrorKind::BrokenPipe`.
+fn is_broken_pipe(err: &(dyn Error + 'static)) -> bool {
+    err.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
 }
 
 /// Exit code for diff mode: 0 when the inputs are identical, 1 when
@@ -1814,7 +2248,7 @@ fn read_aux_set(
     plain_path: Option<&String>,
     csv_path: Option<&String>,
     csv_opts: Option<&CsvOptions>,
-) -> Result<(Vec<NetblockV4>, Vec<NetblockV6>), Box<dyn Error>> {
+) -> Result<(RangeSetBlaze<u32>, RangeSetBlaze<u128>), Box<dyn Error>> {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
 
@@ -1834,7 +2268,7 @@ fn read_aux_set(
     if let Some(path) = csv_path {
         // Validated earlier: CSV options are present when --exclude-csv or
         // --intersect-csv is given
-        let copts = csv_opts.expect("--exclude-csv/--intersect-csv requires CSV options");
+        let copts = csv_opts.ok_or("--exclude-csv/--intersect-csv requires CSV options")?;
         let parsed = read_netblocks_csv_from_file(
             path,
             copts,
@@ -1848,17 +2282,14 @@ fn read_aux_set(
         v6.extend(parsed.v6);
     }
 
-    Ok((aggregate_netblocks(v4), aggregate_netblocks(v6)))
+    Ok((build_range_set(v4), build_range_set(v6)))
 }
 
 fn main() -> ExitCode {
-    #[cfg(all(unix, not(miri)))]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
-
     match run() {
         Ok(code) => code,
+        // Exit silently when a downstream pipe consumer closes stdout early.
+        Err(e) if is_broken_pipe(e.as_ref()) => ExitCode::SUCCESS,
         // Errors are printed via Display for readable messages
         // (returning them from main would print the Debug representation).
         Err(e) => {
@@ -1882,7 +2313,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     // prefixes as-is while --diff-aggregated merges them first, so accepting
     // both would silently pick one behavior.
     if cli.diff && cli.diff_aggregated {
-        fail(err_code, "--diff and --diff-aggregated cannot be used together");
+        return Ok(fail(err_code, "--diff and --diff-aggregated cannot be used together"));
     }
 
     // Validate flag combinations
@@ -1892,72 +2323,81 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             || cli.intersect.is_some()
             || cli.intersect_csv.is_some())
     {
-        fail(
+        return Ok(fail(
             err_code,
             "--diff/--diff-aggregated cannot be combined with \
              --exclude/--exclude-csv/--intersect/--intersect-csv",
-        );
+        ));
     }
     if diff_mode && cli.input.len() != 2 {
-        fail(err_code, "--diff/--diff-aggregated requires exactly two input files");
+        return Ok(fail(err_code, "--diff/--diff-aggregated requires exactly two input files"));
     }
     if diff_mode && cli.output_range {
-        fail(err_code, "--diff/--diff-aggregated cannot be combined with --output-range");
+        return Ok(fail(
+            err_code,
+            "--diff/--diff-aggregated cannot be combined with --output-range",
+        ));
     }
 
     // Validate input formats are mutually exclusive
     if cli.input_range && cli.input_netmask {
-        fail(err_code, "--input-range and --input-netmask are mutually exclusive");
+        return Ok(fail(err_code, "--input-range and --input-netmask are mutually exclusive"));
     }
 
     // Validate output formats are mutually exclusive
     let fmt_count =
         [cli.output_range, cli.output_netmask, cli.output_wildcard].iter().filter(|&&b| b).count();
     if fmt_count > 1 {
-        fail(
+        return Ok(fail(
             err_code,
             "--output-range, --output-netmask, and --output-wildcard are mutually exclusive",
-        );
+        ));
     }
 
     // Validate --delimiter and --fields must be used together
     if cli.delimiter.is_some() != cli.fields.is_some() {
-        fail(err_code, "--delimiter and --fields must be specified together");
+        return Ok(fail(err_code, "--delimiter and --fields must be specified together"));
     }
 
     // Validate --csv-field-number and --csv-field-name are mutually exclusive
     if cli.csv_field_number.is_some() && cli.csv_field_name.is_some() {
-        fail(err_code, "--csv-field-number and --csv-field-name cannot be used together");
+        return Ok(fail(
+            err_code,
+            "--csv-field-number and --csv-field-name cannot be used together",
+        ));
     }
 
     // Validate CSV options are not combined with delimiter/fields
     let has_csv = cli.csv_field_number.is_some() || cli.csv_field_name.is_some();
     let has_delim = cli.delimiter.is_some();
     if has_csv && has_delim {
-        fail(
+        return Ok(fail(
             err_code,
             "--csv-field-number/--csv-field-name cannot be combined with --delimiter/--fields",
-        );
+        ));
     }
 
     // Validate --flexible-csv requires CSV mode
     if cli.flexible_csv && !has_csv {
-        fail(err_code, "--flexible-csv requires --csv-field-number or --csv-field-name");
+        return Ok(fail(
+            err_code,
+            "--flexible-csv requires --csv-field-number or --csv-field-name",
+        ));
     }
 
     // Validate --exclude-csv/--intersect-csv require CSV mode
     if (cli.exclude_csv.is_some() || cli.intersect_csv.is_some()) && !has_csv {
-        fail(
+        return Ok(fail(
             err_code,
             "--exclude-csv/--intersect-csv require --csv-field-number or --csv-field-name",
-        );
+        ));
     }
 
     // Validate --csv-field-number is >= 1 (1-based)
     if let Some(n) = cli.csv_field_number
         && n < 1
     {
-        fail(err_code, "--csv-field-number is 1-based, 0 is not valid");
+        return Ok(fail(err_code, "--csv-field-number is 1-based, 0 is not valid"));
     }
 
     // Parse delimiter and fields into FieldOptions
@@ -1965,11 +2405,13 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         (Some(delim_str), Some(fields_str)) => {
             let delimiter = match parse_delimiter(delim_str) {
                 Ok(ch) => ch,
-                Err(e) => fail(err_code, &format!("invalid delimiter: {}", e)),
+                Err(e) => return Ok(fail(err_code, &format!("invalid delimiter: {}", e))),
             };
             let fields = match parse_field_spec(fields_str) {
                 Ok(f) => f,
-                Err(e) => fail(err_code, &format!("invalid field specification: {}", e)),
+                Err(e) => {
+                    return Ok(fail(err_code, &format!("invalid field specification: {}", e)));
+                }
             };
             Some(FieldOptions { delimiter, fields })
         }
@@ -2006,10 +2448,22 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     };
 
     if diff_mode {
+        let [old_path, new_path] = cli.input.as_slice() else {
+            return Ok(fail(err_code, "--diff/--diff-aggregated requires exactly two input files"));
+        };
         // Any failure during the comparison exits with EXIT_DIFF_ERROR so it
         // cannot be confused with the "differences found" status.
-        return match run_diff(&cli, in_fmt, out_fmt, csv_opts.as_ref(), field_opts.as_ref()) {
+        return match run_diff(
+            &cli,
+            old_path,
+            new_path,
+            in_fmt,
+            out_fmt,
+            csv_opts.as_ref(),
+            field_opts.as_ref(),
+        ) {
             Ok(code) => Ok(code),
+            Err(e) if is_broken_pipe(e.as_ref()) => Ok(ExitCode::SUCCESS),
             Err(e) => {
                 eprintln!("error: {}", e);
                 Ok(ExitCode::from(EXIT_DIFF_ERROR))
@@ -2026,6 +2480,8 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
 
 fn run_diff(
     cli: &Cli,
+    old_path: &str,
+    new_path: &str,
     in_fmt: InputFormat,
     out_fmt: OutputFormat,
     csv_opts: Option<&CsvOptions>,
@@ -2036,8 +2492,8 @@ fn run_diff(
 
     // --max-length is not applied here: both sides must be compared exactly as
     // written, and truncating prefixes would change what is being compared.
-    let old = read_input_file(cli, &cli.input[0], in_fmt, csv_opts, field_opts)?;
-    let new = read_input_file(cli, &cli.input[1], in_fmt, csv_opts, field_opts)?;
+    let old = read_input_file(cli, old_path, in_fmt, csv_opts, field_opts)?;
+    let new = read_input_file(cli, new_path, in_fmt, csv_opts, field_opts)?;
 
     // --diff compares prefixes as-is (contained duplicates removed);
     // --diff-aggregated merges siblings first so lists with identical
@@ -2060,7 +2516,7 @@ fn run_diff(
 
     // Buffered: stdout is line-buffered by default, which would cost one
     // write(2) syscall per emitted netblock.
-    let mut stdout = io::BufWriter::new(io::stdout().lock());
+    let mut stdout = io::BufWriter::with_capacity(IO_BUF_CAPACITY, io::stdout().lock());
 
     if cli.json {
         // JSON diff: removed/added per family, with optional per-file stats.
@@ -2077,7 +2533,7 @@ fn run_diff(
 
         if cli.stats {
             let old_inner = vec![
-                json_str_member("file", &cli.input[0], 3),
+                json_str_member("file", old_path, 3),
                 json_num_member("lines", old.total_lines as u64, 3),
                 json_num_member("invalid", old.invalid_lines as u64, 3),
                 json_num_member("utf8_errors", old.utf8_invalid_lines as u64, 3),
@@ -2085,7 +2541,7 @@ fn run_diff(
                 json_num_member("ipv6", old_v6.len() as u64, 3),
             ];
             let new_inner = vec![
-                json_str_member("file", &cli.input[1], 3),
+                json_str_member("file", new_path, 3),
                 json_num_member("lines", new.total_lines as u64, 3),
                 json_num_member("invalid", new.invalid_lines as u64, 3),
                 json_num_member("utf8_errors", new.utf8_invalid_lines as u64, 3),
@@ -2118,7 +2574,7 @@ fn run_diff(
     // invalidate the result, so those errors stay ignored.
     if cli.stats {
         let mut stderr = io::stderr().lock();
-        let _ = writeln!(stderr, "--- {}", cli.input[0]);
+        let _ = writeln!(stderr, "--- {}", old_path);
         let _ = writeln!(
             stderr,
             "  Lines: {}  Invalid: {}  UTF-8 errors: {}  IPv4: {}  IPv6: {}",
@@ -2128,7 +2584,7 @@ fn run_diff(
             old_v4.len(),
             old_v6.len()
         );
-        let _ = writeln!(stderr, "+++ {}", cli.input[1]);
+        let _ = writeln!(stderr, "+++ {}", new_path);
         let _ = writeln!(
             stderr,
             "  Lines: {}  Invalid: {}  UTF-8 errors: {}  IPv4: {}  IPv6: {}",
@@ -2174,7 +2630,8 @@ fn run_aggregate(
                 cli.flexible_csv,
             )?
         } else {
-            let mut reader = io::BufReader::new(io::stdin());
+            let stdin = io::stdin();
+            let mut reader = io::BufReader::with_capacity(IO_BUF_CAPACITY, stdin.lock());
             read_netblocks(
                 &mut reader,
                 in_fmt,
@@ -2209,8 +2666,8 @@ fn run_aggregate(
     let v4_before = parsed.v4.len();
     let v6_before = parsed.v6.len();
 
-    let mut result_v4 = aggregate_netblocks(parsed.v4);
-    let mut result_v6 = aggregate_netblocks(parsed.v6);
+    let mut result_v4 = build_range_set(parsed.v4);
+    let mut result_v6 = build_range_set(parsed.v6);
 
     // Apply --exclude / --exclude-csv if specified.
     // --exclude is always parsed in plain line mode accepting any supported
@@ -2220,11 +2677,11 @@ fn run_aggregate(
         let (excl_v4, excl_v6) =
             read_aux_set(cli, cli.exclude.as_ref(), cli.exclude_csv.as_ref(), csv_opts)?;
 
-        if accept_v4 && !excl_v4.is_empty() {
-            result_v4 = subtract_set(result_v4, &excl_v4);
+        if accept_v4 {
+            result_v4 = subtract_range_sets(result_v4, excl_v4);
         }
-        if accept_v6 && !excl_v6.is_empty() {
-            result_v6 = subtract_set(result_v6, &excl_v6);
+        if accept_v6 {
+            result_v6 = subtract_range_sets(result_v6, excl_v6);
         }
     }
 
@@ -2246,27 +2703,34 @@ fn run_aggregate(
         }
 
         if accept_v4 {
-            result_v4 = intersect_sets(&result_v4, &isect_v4);
+            result_v4 = intersect_range_sets(result_v4, isect_v4);
         }
         if accept_v6 {
-            result_v6 = intersect_sets(&result_v6, &isect_v6);
+            result_v6 = intersect_range_sets(result_v6, isect_v6);
         }
     }
 
-    // Render output lines once so the emitted results and the "aggregated"
-    // stats report the same entry counts (with --output-range, contiguous
-    // CIDRs merge into fewer range entries than there are netblocks).
-    let out4 = if accept_v4 { format_blocks(&result_v4, out_fmt) } else { Vec::new() };
-    let out6 = if accept_v6 { format_blocks(&result_v6, out_fmt) } else { Vec::new() };
-
     // Output aggregated netblocks to stdout. Buffered: stdout is line-buffered
     // by default, which would cost one write(2) syscall per emitted netblock.
-    let mut stdout = io::BufWriter::new(io::stdout().lock());
+    let mut stdout = io::BufWriter::with_capacity(IO_BUF_CAPACITY, io::stdout().lock());
 
     if cli.json {
-        // JSON: results4 / results6 arrays, plus an optional separate stats object.
-        let mut members =
-            vec![json_array_member("results4", &out4, 1), json_array_member("results6", &out6, 1)];
+        // JSON: results4 / results6 arrays streamed directly, plus an optional
+        // separate stats object.
+        stdout.write_all(b"{\n")?;
+        let count4 = if accept_v4 {
+            write_json_range_set_member::<NetblockV4>("results4", &result_v4, out_fmt, &mut stdout)?
+        } else {
+            stdout.write_all(b"  \"results4\": []")?;
+            0
+        };
+        stdout.write_all(b",\n")?;
+        let count6 = if accept_v6 {
+            write_json_range_set_member::<NetblockV6>("results6", &result_v6, out_fmt, &mut stdout)?
+        } else {
+            stdout.write_all(b"  \"results6\": []")?;
+            0
+        };
 
         if cli.stats {
             let mut stats_inner = vec![
@@ -2278,28 +2742,36 @@ fn run_aggregate(
                 stats_inner.push(json_family_stats(
                     "ipv4",
                     v4_before,
-                    out4.len(),
-                    &total_addresses_string(&result_v4),
+                    count4,
+                    &total_addresses_v4(&result_v4),
                 ));
             }
             if accept_v6 {
                 stats_inner.push(json_family_stats(
                     "ipv6",
                     v6_before,
-                    out6.len(),
-                    &total_addresses_string(&result_v6),
+                    count6,
+                    &total_addresses_v6(&result_v6),
                 ));
             }
-            members.push(json_object_member("stats", &stats_inner, 1));
+            write!(stdout, ",\n{}", json_object_member("stats", &stats_inner, 1))?;
         }
 
-        write!(stdout, "{}", json_document(&members))?;
+        stdout.write_all(b"\n}\n")?;
         stdout.flush()?;
         return Ok(input_exit_code(failed_files));
     }
 
-    write_lines(&out4, &mut stdout)?;
-    write_lines(&out6, &mut stdout)?;
+    let count4 = if accept_v4 {
+        write_range_set::<NetblockV4>(&result_v4, out_fmt, &mut stdout)?
+    } else {
+        0
+    };
+    let count6 = if accept_v6 {
+        write_range_set::<NetblockV6>(&result_v6, out_fmt, &mut stdout)?
+    } else {
+        0
+    };
     // Flush before the stats go to stderr so the two streams stay in order
     stdout.flush()?;
 
@@ -2317,8 +2789,8 @@ fn run_aggregate(
                 stderr,
                 "IPv4: {} -> {} aggregated ({} addresses)",
                 v4_before,
-                out4.len(),
-                total_addresses_string(&result_v4)
+                count4,
+                total_addresses_v4(&result_v4)
             );
         }
         if accept_v6 {
@@ -2326,8 +2798,8 @@ fn run_aggregate(
                 stderr,
                 "IPv6: {} -> {} aggregated ({} addresses)",
                 v6_before,
-                out6.len(),
-                total_addresses_string(&result_v6)
+                count6,
+                total_addresses_v6(&result_v6)
             );
         }
     }
