@@ -132,9 +132,32 @@ struct Cli {
 
     /// Compute the multiway intersection across all positional input files
     /// (`file1 & file2 & ...`) instead of their union. Requires at least two
-    /// input files. Cannot be combined with --diff/--diff-aggregated.
+    /// input files. Cannot be combined with --xor-all or
+    /// --diff/--diff-aggregated.
     #[arg(long)]
     intersect_all: bool,
+
+    /// Compute the symmetric difference (XOR) with netblocks in FILE
+    /// (repeatable; alias: --sym-diff). Emits addresses present in an odd
+    /// number of sets (`main ^ F1 ^ F2 ...`). Always parsed in plain line mode
+    /// accepting every supported input format. Cannot be combined with
+    /// --diff/--diff-aggregated.
+    #[arg(long, visible_alias = "sym-diff", value_name = "FILE")]
+    xor: Vec<String>,
+
+    /// Like --xor, but FILE is parsed as CSV using the active
+    /// --csv-field-number/--csv-field-name options (repeatable; alias:
+    /// --sym-diff-csv; one of the CSV field options is required).
+    #[arg(long, visible_alias = "sym-diff-csv", value_name = "FILE")]
+    xor_csv: Vec<String>,
+
+    /// Compute the multiway symmetric difference (XOR) across all positional
+    /// input files (`file1 ^ file2 ^ ...`) instead of their union (alias:
+    /// --sym-diff-all). Emits addresses present in an odd number of files.
+    /// Requires at least two input files. Cannot be combined with
+    /// --intersect-all or --diff/--diff-aggregated.
+    #[arg(long, visible_alias = "sym-diff-all")]
+    xor_all: bool,
 
     /// Output the complement of the aggregated result (all addresses not in the
     /// result). With --within, computes `within \ result` instead of inverting
@@ -1322,6 +1345,16 @@ fn multiway_intersect<T: Integer>(sets: Vec<RangeSetBlaze<T>>) -> RangeSetBlaze<
     sets.intersection()
 }
 
+/// Compute the multiway symmetric difference (XOR) of zero or more
+/// `RangeSetBlaze` sets in a single streaming pass (addresses present in an
+/// odd number of input sets).
+fn multiway_xor<T: Integer>(sets: Vec<RangeSetBlaze<T>>) -> RangeSetBlaze<T> {
+    if sets.is_empty() {
+        return RangeSetBlaze::new();
+    }
+    sets.symmetric_difference()
+}
+
 /// Return the complement of `set` over the full integer domain
 /// (`T::min_value()..=T::max_value()`).
 fn invert_range_set<T: Integer>(set: RangeSetBlaze<T>) -> RangeSetBlaze<T> {
@@ -2340,7 +2373,8 @@ fn read_single_aux_set(
     csv_opts: Option<&CsvOptions>,
 ) -> Result<(RangeSetBlaze<u32>, RangeSetBlaze<u128>), Box<dyn Error>> {
     let parsed = if is_csv {
-        let copts = csv_opts.ok_or("--exclude-csv/--intersect-csv requires CSV options")?;
+        let copts =
+            csv_opts.ok_or("--exclude-csv/--intersect-csv/--xor-csv requires CSV options")?;
         read_netblocks_csv_from_file(
             path,
             copts,
@@ -2451,19 +2485,29 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
             || !cli.intersect.is_empty()
             || !cli.intersect_csv.is_empty()
             || cli.intersect_union
-            || cli.intersect_all)
+            || cli.intersect_all
+            || !cli.xor.is_empty()
+            || !cli.xor_csv.is_empty()
+            || cli.xor_all)
     {
         return Ok(fail(
             err_code,
             "--diff/--diff-aggregated cannot be combined with \
-             --exclude/--exclude-csv/--intersect/--intersect-csv/--intersect-union/--intersect-all",
+             --exclude/--exclude-csv/--intersect/--intersect-csv/--intersect-union/\
+             --intersect-all/--xor/--xor-csv/--xor-all",
         ));
     }
     if cli.intersect_union && cli.intersect.is_empty() && cli.intersect_csv.is_empty() {
         return Ok(fail(err_code, "--intersect-union requires --intersect or --intersect-csv"));
     }
+    if cli.intersect_all && cli.xor_all {
+        return Ok(fail(err_code, "--intersect-all and --xor-all cannot be used together"));
+    }
     if cli.intersect_all && cli.input.len() < 2 {
         return Ok(fail(err_code, "--intersect-all requires at least two input files"));
+    }
+    if cli.xor_all && cli.input.len() < 2 {
+        return Ok(fail(err_code, "--xor-all requires at least two input files"));
     }
     if cli.invert && cli.gaps {
         return Ok(fail(err_code, "--invert and --gaps cannot be used together"));
@@ -2530,11 +2574,13 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         ));
     }
 
-    // Validate --exclude-csv/--intersect-csv require CSV mode
-    if (!cli.exclude_csv.is_empty() || !cli.intersect_csv.is_empty()) && !has_csv {
+    // Validate --exclude-csv/--intersect-csv/--xor-csv require CSV mode
+    if (!cli.exclude_csv.is_empty() || !cli.intersect_csv.is_empty() || !cli.xor_csv.is_empty())
+        && !has_csv
+    {
         return Ok(fail(
             err_code,
-            "--exclude-csv/--intersect-csv require --csv-field-number or --csv-field-name",
+            "--exclude-csv/--intersect-csv/--xor-csv require --csv-field-number or --csv-field-name",
         ));
     }
 
@@ -2782,9 +2828,10 @@ fn run_aggregate(
         v6_before,
         mut result_v4,
         mut result_v6,
-    ) = if cli.intersect_all {
-        // Multiway intersection across all positional input files. Any unreadable
-        // file aborts immediately so we never silently widen the intersection.
+    ) = if cli.intersect_all || cli.xor_all {
+        // Multiway intersection or symmetric difference across all positional
+        // input files. Any unreadable file aborts immediately so missing inputs
+        // never silently alter the set result.
         let mut sets_v4 = Vec::with_capacity(cli.input.len());
         let mut sets_v6 = Vec::with_capacity(cli.input.len());
         let mut total_lines = 0usize;
@@ -2812,14 +2859,20 @@ fn run_aggregate(
             }
         }
 
+        let (combined_v4, combined_v6) = if cli.xor_all {
+            (multiway_xor(sets_v4), multiway_xor(sets_v6))
+        } else {
+            (multiway_intersect(sets_v4), multiway_intersect(sets_v6))
+        };
+
         (
             total_lines,
             invalid_lines,
             utf8_invalid_lines,
             v4_before,
             v6_before,
-            multiway_intersect(sets_v4),
-            multiway_intersect(sets_v6),
+            combined_v4,
+            combined_v6,
         )
     } else {
         // Read all input files (or stdin when none are given) and union them.
@@ -2961,7 +3014,33 @@ fn run_aggregate(
         }
     }
 
-    // Apply --within, --invert, and --gaps after --exclude / --intersect.
+    // Apply --xor / --xor-csv if specified (multiway symmetric difference across
+    // the current result and every XOR filter file).
+    if !cli.xor.is_empty() || !cli.xor_csv.is_empty() {
+        let xor_sources = cli
+            .xor
+            .iter()
+            .map(|p| (p.as_str(), false))
+            .chain(cli.xor_csv.iter().map(|p| (p.as_str(), true)));
+
+        let mut sets_v4 = vec![result_v4];
+        let mut sets_v6 = vec![result_v6];
+
+        for (path, is_csv) in xor_sources {
+            let (xor_v4, xor_v6) = read_single_aux_set(cli, path, is_csv, csv_opts)?;
+            if accept_v4 {
+                sets_v4.push(xor_v4);
+            }
+            if accept_v6 {
+                sets_v6.push(xor_v6);
+            }
+        }
+
+        result_v4 = if accept_v4 { multiway_xor(sets_v4) } else { RangeSetBlaze::new() };
+        result_v6 = if accept_v6 { multiway_xor(sets_v6) } else { RangeSetBlaze::new() };
+    }
+
+    // Apply --within, --invert, and --gaps after --exclude / --intersect / --xor.
     if cli.invert {
         if let Some((within_v4, within_v6)) = within_bounds {
             if accept_v4 {

@@ -2536,3 +2536,90 @@ fn property_multiway_intersect_matches_pairwise_intersection() {
         assert_eq!(actual, expected);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Featureset 3: --xor / --sym-diff, --xor-csv, --xor-all
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multiway_xor_v4_and_v6() {
+    assert!(multiway_xor::<u32>(Vec::new()).is_empty());
+
+    let a = build_range_set(l4(&["10.0.0.0/24", "10.0.1.0/24"]));
+    let b = build_range_set(l4(&["10.0.1.0/24", "10.0.2.0/24"]));
+    // Identical pair cancels to empty
+    assert!(multiway_xor(vec![a.clone(), a.clone()]).is_empty());
+
+    // 2-way XOR keeps addresses unique to either set
+    let xor2 = multiway_xor(vec![a.clone(), b.clone()]);
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV4>(xor2.into_ranges())),
+        ["10.0.0.0/24", "10.0.2.0/24"]
+    );
+
+    // 3-way XOR keeps addresses in an odd number of sets (1 or 3)
+    let c = build_range_set(l4(&["10.0.1.0/24", "10.0.3.0/24"]));
+    let xor3 = multiway_xor(vec![a, b, c]);
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV4>(xor3.into_ranges())),
+        ["10.0.0.0/22"]
+    );
+
+    // IPv6 2-way XOR
+    let v6_a = build_range_set(l6(&["2001:db8::/32"]));
+    let v6_b = build_range_set(l6(&["2001:db8::/33", "2001:db9::/32"]));
+    let xor6 = multiway_xor(vec![v6_a, v6_b]);
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV6>(xor6.into_ranges())),
+        ["2001:db8:8000::/33", "2001:db9::/32"]
+    );
+}
+
+#[test]
+fn cli_parses_xor_and_sym_diff_aliases() {
+    let c = Cli::try_parse_from([
+        "raggre",
+        "-4",
+        "--xor",
+        "x1.txt",
+        "--sym-diff",
+        "x2.txt",
+        "--csv-field-number",
+        "1",
+        "--xor-csv",
+        "c1.csv",
+        "--sym-diff-csv",
+        "c2.csv",
+        "main.txt",
+    ])
+    .unwrap();
+    assert_eq!(c.xor, ["x1.txt", "x2.txt"]);
+    assert_eq!(c.xor_csv, ["c1.csv", "c2.csv"]);
+    assert!(!c.xor_all);
+
+    let all = Cli::try_parse_from(["raggre", "-4", "--sym-diff-all", "a.txt", "b.txt"]).unwrap();
+    assert!(all.xor_all);
+}
+
+#[test]
+fn property_multiway_xor_identities() {
+    let mut rng = StdRng::seed_from_u64(0x573D_1FF0);
+    for _ in 0..1000 {
+        let a = build_range_set(rand_set_v4(&mut rng, 6));
+        let b = build_range_set(rand_set_v4(&mut rng, 6));
+        let c = build_range_set(rand_set_v4(&mut rng, 6));
+
+        // 2-way XOR equals (a - b) | (b - a)
+        let left_only = subtract_range_sets(a.clone(), b.clone());
+        let right_only = subtract_range_sets(b.clone(), a.clone());
+        let expected2 = &left_only | &right_only;
+        assert_eq!(multiway_xor(vec![a.clone(), b.clone()]), expected2);
+
+        // Self-inverse: a ^ b ^ b == a
+        assert_eq!(multiway_xor(vec![a.clone(), b.clone(), b.clone()]), a);
+
+        // Associativity: multiway_xor([a, b, c]) == (a ^ b) ^ c
+        let ab = multiway_xor(vec![a.clone(), b.clone()]);
+        assert_eq!(multiway_xor(vec![a, b, c.clone()]), multiway_xor(vec![ab, c]));
+    }
+}

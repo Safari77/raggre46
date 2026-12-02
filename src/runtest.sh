@@ -670,6 +670,95 @@ _RC=$?
 [ "${_RC}" -eq 2 ] || fail "--diff --intersect-union should exit 2, got ${_RC}"
 
 # ---------------------------------------------------------------------------
+# --xor / --sym-diff, --xor-csv, --xor-all (Featureset 3)
+# ---------------------------------------------------------------------------
+
+for _f in test_xor_a.txt test_xor_b.txt test_xor_c.txt test_xor_b.csv; do
+  if [ ! -f "${_f}" ]; then
+    echo "${_f} missing"
+    exit 1
+  fi
+done
+
+# 2-way --xor (v4, v6, and self-cancellation)
+run
+_RESULT=$(raggre -4 --xor test_xor_b.txt test_xor_a.txt)
+_EXPECTED=$(printf '10.0.0.0/24\n10.0.2.0/24')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--xor v4: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre -6 --xor test_xor_b.txt test_xor_a.txt)
+_EXPECTED=$(printf '2001:db8:8000::/33\n2001:db9::/32')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--xor v6: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre -4 --xor test_xor_a.txt test_xor_a.txt)
+[ -z "${_RESULT}" ] || fail "--xor identical files should be empty, got '${_RESULT}'"
+
+# --sym-diff alias
+run
+_RESULT=$(raggre -4 --sym-diff test_xor_b.txt test_xor_a.txt)
+_EXPECTED=$(printf '10.0.0.0/24\n10.0.2.0/24')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--sym-diff alias: got '${_RESULT}'"
+
+# Repeatable --xor (3-way odd parity merges 10.0.0..3/24 into 10.0.0.0/22)
+run
+_RESULT=$(raggre -4 --xor test_xor_b.txt --xor test_xor_c.txt test_xor_a.txt)
+[ "${_RESULT}" = "10.0.0.0/22" ] || fail "repeatable --xor 3-way v4: got '${_RESULT}'"
+
+# --xor-csv and --sym-diff-csv
+run
+_RESULT=$(raggre -4 --csv-field-name prefix --xor-csv test_xor_b.csv test_xor_b.csv)
+[ -z "${_RESULT}" ] || fail "--xor-csv self-cancel should be empty, got '${_RESULT}'"
+
+run
+_RESULT=$(printf 'label,prefix\na,10.0.0.0/24\nb,10.0.1.0/24\n' | raggre -4 --csv-field-name prefix --sym-diff-csv test_xor_b.csv)
+_EXPECTED=$(printf '10.0.0.0/24\n10.0.2.0/24')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--sym-diff-csv: got '${_RESULT}'"
+
+# --xor-all and --sym-diff-all across 3 positional files
+run
+_RESULT=$(raggre -4 --xor-all test_xor_a.txt test_xor_b.txt test_xor_c.txt)
+[ "${_RESULT}" = "10.0.0.0/22" ] || fail "--xor-all v4: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre -6 --sym-diff-all test_xor_a.txt test_xor_b.txt test_xor_c.txt)
+[ "${_RESULT}" = "2001:db8:8000::/33" ] || fail "--sym-diff-all v6: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre --xor-all test_xor_a.txt test_xor_b.txt test_xor_c.txt)
+_EXPECTED=$(printf '10.0.0.0/22\n2001:db8:8000::/33')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--xor-all mixed: got '${_RESULT}'"
+
+# --xor-all composes with --within and fails on missing file
+run
+_RESULT=$(raggre -4 --xor-all --within 10.0.0.0/23 test_xor_a.txt test_xor_b.txt test_xor_c.txt)
+[ "${_RESULT}" = "10.0.0.0/23" ] || fail "--xor-all + --within: got '${_RESULT}'"
+
+run
+raggre -4 --xor-all test_xor_a.txt "${_TMPDIR}/missing.txt" 2>/dev/null && fail "--xor-all with missing file should fail"
+
+# Validation errors for --xor / --xor-csv / --xor-all
+run
+raggre -4 --xor-all --intersect-all test_xor_a.txt test_xor_b.txt 2>/dev/null && fail "--xor-all --intersect-all should fail"
+
+run
+raggre -4 --xor-all test_xor_a.txt 2>/dev/null && fail "--xor-all with 1 file should fail"
+
+run
+raggre -4 --xor-csv test_xor_b.csv test_xor_a.txt 2>/dev/null && fail "--xor-csv without CSV options should fail"
+
+run
+raggre -4 --diff --xor test_xor_c.txt test_xor_a.txt test_xor_b.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "--diff --xor should exit 2, got ${_RC}"
+
+run
+raggre -4 --diff --xor-all test_xor_a.txt test_xor_b.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "--diff --xor-all should exit 2, got ${_RC}"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 
