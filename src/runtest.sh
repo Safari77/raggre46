@@ -870,6 +870,106 @@ _RC=$?
 [ "${_RC}" -eq 2 ] || fail "--diff --contains should exit 2, got ${_RC}"
 
 # ---------------------------------------------------------------------------
+# Set-relation predicates: --is-subset, --is-superset, --is-disjoint,
+#                          --is-equal, --is-universal (Featureset 5)
+# ---------------------------------------------------------------------------
+
+for _f in test_pred_approved.txt test_pred_allowlist.txt test_pred_bogons.txt; do
+  if [ ! -f "${_f}" ]; then
+    echo "${_f} missing"
+    exit 1
+  fi
+done
+
+# --is-subset (true via file and stdin, silent stdout; false with --explain)
+run
+_RESULT=$(raggre --is-subset test_pred_approved.txt test_pred_allowlist.txt)
+_RC=$?
+[ "${_RC}" -eq 0 ] && [ -z "${_RESULT}" ] || fail "--is-subset true: rc=${_RC} out='${_RESULT}'"
+
+run
+printf '10.0.1.0/24\n' | raggre -4 --is-subset test_pred_approved.txt || fail "--is-subset stdin should succeed"
+
+run
+_RESULT=$(printf '10.0.1.0/24\n192.0.2.0/24\n' | raggre -4 --is-subset test_pred_approved.txt --explain)
+_RC=$?
+[ "${_RC}" -eq 1 ] && [ "${_RESULT}" = "192.0.2.0/24" ] || fail "--is-subset false --explain: rc=${_RC} out='${_RESULT}'"
+
+# --is-superset (true and false with --explain)
+run
+raggre --is-superset test_pred_allowlist.txt test_pred_approved.txt || fail "--is-superset true failed"
+
+run
+_RESULT=$(raggre -4 --is-superset test_pred_approved.txt test_pred_allowlist.txt --explain)
+_RC=$?
+[ "${_RC}" -eq 1 ] && echo "${_RESULT}" | grep -q '10.0.0.0/24' || fail "--is-superset false --explain: rc=${_RC} out='${_RESULT}'"
+
+# --is-disjoint (true and false with --explain)
+run
+raggre --is-disjoint test_pred_bogons.txt test_pred_allowlist.txt || fail "--is-disjoint true failed"
+
+run
+_RESULT=$(printf '10.0.1.0/24\n192.0.2.128/25\n' | raggre -4 --is-disjoint test_pred_bogons.txt --explain)
+_RC=$?
+[ "${_RC}" -eq 1 ] && [ "${_RESULT}" = "192.0.2.128/25" ] || fail "--is-disjoint false --explain: rc=${_RC} out='${_RESULT}'"
+
+# --is-equal (same coverage with split prefixes, and --json --explain on failure)
+run
+printf '10.0.0.0/17\n10.0.128.0/17\n' | raggre -4 --is-equal test_pred_approved.txt || fail "--is-equal split halves should succeed"
+
+run
+_RESULT=$(printf '10.0.0.0/17\n' | raggre -4 --is-equal test_pred_approved.txt --json --explain)
+_RC=$?
+[ "${_RC}" -eq 1 ] && echo "${_RESULT}" | grep -q '"predicate": "is_equal"' && echo "${_RESULT}" | grep -q '"10.0.128.0/17"' || fail "--is-equal --json --explain: rc=${_RC} out='${_RESULT}'"
+
+# --is-universal (v4, v6, partial --explain, empty, and --stats)
+run
+printf '0.0.0.0/1\n128.0.0.0/1\n' | raggre -4 --is-universal || fail "--is-universal v4 should succeed"
+
+run
+printf '::/1\n8000::/1\n' | raggre -6 --is-universal || fail "--is-universal v6 should succeed"
+
+run
+_RESULT=$(printf '0.0.0.0/1\n' | raggre -4 --is-universal --explain)
+_RC=$?
+[ "${_RC}" -eq 1 ] && [ "${_RESULT}" = "128.0.0.0/1" ] || fail "--is-universal partial --explain: rc=${_RC} out='${_RESULT}'"
+
+run
+raggre --is-universal < /dev/null
+_RC=$?
+[ "${_RC}" -eq 1 ] || fail "--is-universal empty should exit 1, got ${_RC}"
+
+run
+_STATS=$(printf '0.0.0.0/0\n' | raggre -4 --is-universal --stats 2>&1 >/dev/null)
+echo "${_STATS}" | grep -q 'Predicate: is_universal  Result: true' || fail "--is-universal --stats: '${_STATS}'"
+
+# Predicate error exit code 2 (missing files and invalid flag combinations)
+run
+raggre -4 --is-subset "${_TMPDIR}/missing_ref.txt" test_pred_allowlist.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "--is-subset missing ref should exit 2, got ${_RC}"
+
+run
+raggre -4 --is-subset test_pred_approved.txt "${_TMPDIR}/missing_in.txt" 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "--is-subset missing input should exit 2, got ${_RC}"
+
+run
+raggre -4 --is-subset test_pred_approved.txt --is-disjoint test_pred_bogons.txt test_pred_allowlist.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "combining two predicates should exit 2, got ${_RC}"
+
+run
+raggre -4 --is-subset test_pred_approved.txt --contains 10.0.1.1 test_pred_allowlist.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "predicate + --contains should exit 2, got ${_RC}"
+
+run
+raggre -4 --diff --is-equal test_pred_approved.txt test_pred_allowlist.txt test_pred_allowlist.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "--diff + predicate should exit 2, got ${_RC}"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 

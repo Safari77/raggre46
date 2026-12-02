@@ -2764,3 +2764,236 @@ fn property_eval_range_query_matches_exact_containment() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Featureset 5: set-relation predicates (--is-subset, --is-superset, --is-disjoint,
+//               --is-equal, --is-universal)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn eval_binary_predicate_v4_and_v6_all_variants() {
+    let sub = build_range_set(l4(&["10.0.0.0/24"]));
+    let sup = build_range_set(l4(&["10.0.0.0/16"]));
+    let other = build_range_set(l4(&["192.168.0.0/24"]));
+    let mixed = build_range_set(l4(&["10.0.0.0/24", "192.168.0.0/24"]));
+
+    // Subset
+    assert_eq!(eval_binary_predicate(Predicate::Subset(""), &sub, &sup, true).0, true);
+    let (ok, viol) = eval_binary_predicate(Predicate::Subset(""), &mixed, &sup, true);
+    assert!(!ok);
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV4>(viol.into_ranges())),
+        ["192.168.0.0/24"]
+    );
+
+    // Superset
+    assert!(eval_binary_predicate(Predicate::Superset(""), &sup, &sub, true).0);
+    let (ok, viol) = eval_binary_predicate(Predicate::Superset(""), &sub, &mixed, true);
+    assert!(!ok);
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV4>(viol.into_ranges())),
+        ["192.168.0.0/24"]
+    );
+
+    // Disjoint
+    assert!(eval_binary_predicate(Predicate::Disjoint(""), &sub, &other, true).0);
+    let (ok, viol) = eval_binary_predicate(Predicate::Disjoint(""), &mixed, &sup, true);
+    assert!(!ok);
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV4>(viol.into_ranges())),
+        ["10.0.0.0/24"]
+    );
+
+    // Equal (same coverage with different prefix granularity)
+    let split = build_range_set(l4(&["10.0.0.0/25", "10.0.0.128/25"]));
+    assert!(eval_binary_predicate(Predicate::Equal(""), &sub, &split, true).0);
+    let (ok, viol) = eval_binary_predicate(Predicate::Equal(""), &sub, &mixed, true);
+    assert!(!ok);
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV4>(viol.into_ranges())),
+        ["192.168.0.0/24"]
+    );
+
+    // Universal (v4 and v6)
+    let full4 = build_range_set(l4(&["0.0.0.0/1", "128.0.0.0/1"]));
+    assert!(eval_binary_predicate(Predicate::Universal, &full4, &RangeSetBlaze::new(), true).0);
+    let half6 = build_range_set(l6(&["::/1"]));
+    let (ok6, viol6) =
+        eval_binary_predicate(Predicate::Universal, &half6, &RangeSetBlaze::new(), true);
+    assert!(!ok6);
+    assert_eq!(strs(&sorted_ranges_to_netblocks::<NetblockV6>(viol6.into_ranges())), ["8000::/1"]);
+}
+
+#[test]
+fn write_predicate_output_modes() {
+    let viol4 = build_range_set(l4(&["192.168.0.0/24"]));
+    let empty6 = RangeSetBlaze::<u128>::new();
+
+    // Default silent
+    let mut out = Vec::new();
+    write_predicate_output(
+        Predicate::Subset("a"),
+        false,
+        &viol4,
+        &empty6,
+        false,
+        false,
+        false,
+        OutputFormat::Cidr,
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.is_empty());
+
+    // --explain emits violations on failure, empty on success
+    let mut out = Vec::new();
+    write_predicate_output(
+        Predicate::Subset("a"),
+        false,
+        &viol4,
+        &empty6,
+        true,
+        false,
+        false,
+        OutputFormat::Cidr,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "192.168.0.0/24\n");
+
+    let mut out = Vec::new();
+    write_predicate_output(
+        Predicate::Subset("a"),
+        true,
+        &RangeSetBlaze::new(),
+        &empty6,
+        true,
+        false,
+        false,
+        OutputFormat::Cidr,
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.is_empty());
+
+    // --json without --explain
+    let mut out = Vec::new();
+    write_predicate_output(
+        Predicate::Disjoint("b"),
+        true,
+        &RangeSetBlaze::new(),
+        &empty6,
+        false,
+        false,
+        true,
+        OutputFormat::Cidr,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "{\n  \"predicate\": \"is_disjoint\",\n  \"result\": true\n}\n"
+    );
+
+    // --json with --explain includes violations4/violations6
+    let mut out = Vec::new();
+    write_predicate_output(
+        Predicate::Subset("a"),
+        false,
+        &viol4,
+        &empty6,
+        true,
+        false,
+        true,
+        OutputFormat::Range,
+        &mut out,
+    )
+    .unwrap();
+    let s = String::from_utf8(out).unwrap();
+    assert!(s.contains("\"predicate\": \"is_subset\""));
+    assert!(s.contains("\"result\": false"));
+    assert!(s.contains("\"192.168.0.0-192.168.0.255\""));
+
+    // -q suppresses JSON too
+    let mut out = Vec::new();
+    write_predicate_output(
+        Predicate::Equal("a"),
+        false,
+        &viol4,
+        &empty6,
+        true,
+        true,
+        true,
+        OutputFormat::Cidr,
+        &mut out,
+    )
+    .unwrap();
+    assert!(out.is_empty());
+
+    // Write errors propagate
+    assert!(
+        write_predicate_output(
+            Predicate::Subset("a"),
+            false,
+            &viol4,
+            &empty6,
+            true,
+            false,
+            false,
+            OutputFormat::Cidr,
+            &mut FailingWriter,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn cli_parses_predicate_flags() {
+    assert_eq!(
+        Cli::try_parse_from(["raggre", "--is-subset", "ref.txt"]).unwrap().is_subset.as_deref(),
+        Some("ref.txt")
+    );
+    assert_eq!(
+        Cli::try_parse_from(["raggre", "--is-superset", "ref.txt"]).unwrap().is_superset.as_deref(),
+        Some("ref.txt")
+    );
+    assert_eq!(
+        Cli::try_parse_from(["raggre", "--is-disjoint", "ref.txt"]).unwrap().is_disjoint.as_deref(),
+        Some("ref.txt")
+    );
+    assert_eq!(
+        Cli::try_parse_from(["raggre", "--is-equal", "ref.txt"]).unwrap().is_equal.as_deref(),
+        Some("ref.txt")
+    );
+    assert!(Cli::try_parse_from(["raggre", "-4", "--is-universal"]).unwrap().is_universal);
+}
+
+#[test]
+fn property_predicates_match_set_identities() {
+    let mut rng = StdRng::seed_from_u64(0x9A3D_1CA7);
+    for _ in 0..1000 {
+        let a = build_range_set(rand_set_v4(&mut rng, 6));
+        let b = build_range_set(rand_set_v4(&mut rng, 6));
+
+        let diff_ab = subtract_range_sets(a.clone(), b.clone());
+        let diff_ba = subtract_range_sets(b.clone(), a.clone());
+        let inter = intersect_range_sets(a.clone(), b.clone());
+        let xor_ab = multiway_xor(vec![a.clone(), b.clone()]);
+
+        let (sub_ok, sub_v) = eval_binary_predicate(Predicate::Subset(""), &a, &b, true);
+        assert_eq!(sub_ok, diff_ab.is_empty());
+        assert_eq!(sub_v, diff_ab);
+
+        let (sup_ok, sup_v) = eval_binary_predicate(Predicate::Superset(""), &a, &b, true);
+        assert_eq!(sup_ok, diff_ba.is_empty());
+        assert_eq!(sup_v, diff_ba);
+
+        let (dis_ok, dis_v) = eval_binary_predicate(Predicate::Disjoint(""), &a, &b, true);
+        assert_eq!(dis_ok, inter.is_empty());
+        assert_eq!(dis_v, inter);
+
+        let (eq_ok, eq_v) = eval_binary_predicate(Predicate::Equal(""), &a, &b, true);
+        assert_eq!(eq_ok, xor_ab.is_empty());
+        assert_eq!(eq_v, xor_ab);
+    }
+}

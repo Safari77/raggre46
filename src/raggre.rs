@@ -207,14 +207,48 @@ struct Cli {
     lookup: Vec<String>,
 
     /// Show detailed match/miss explanations (including the covering range or
-    /// uncovered gap) for --contains and --lookup queries.
+    /// uncovered gap) for --contains/--lookup queries, or violating/missing
+    /// blocks for --is-* predicates.
     #[arg(long)]
     explain: bool,
 
-    /// Suppress standard output for --contains and --lookup queries (exit
-    /// status only).
+    /// Suppress standard output for --contains/--lookup queries and --is-*
+    /// predicates (exit status only).
     #[arg(short = 'q', long)]
     quiet: bool,
+
+    /// Test whether the aggregated result is a subset of FILE (every address
+    /// in the result is also covered by FILE). Exits 0 if true, 1 if false,
+    /// 2 on error. Silent by default; use --explain for violating blocks or
+    /// --json for JSON output.
+    #[arg(long, value_name = "FILE")]
+    is_subset: Option<String>,
+
+    /// Test whether the aggregated result is a superset of FILE (every address
+    /// in FILE is covered by the result). Exits 0 if true, 1 if false, 2 on
+    /// error. Silent by default; use --explain for missing blocks or --json
+    /// for JSON output.
+    #[arg(long, value_name = "FILE")]
+    is_superset: Option<String>,
+
+    /// Test whether the aggregated result is disjoint from FILE (zero shared
+    /// addresses). Exits 0 if true, 1 if false, 2 on error. Silent by default;
+    /// use --explain for overlapping blocks or --json for JSON output.
+    #[arg(long, value_name = "FILE")]
+    is_disjoint: Option<String>,
+
+    /// Test whether the aggregated result covers the exact same addresses as
+    /// FILE. Exits 0 if true, 1 if false, 2 on error. Silent by default; use
+    /// --explain for differing blocks or --json for JSON output.
+    #[arg(long, value_name = "FILE")]
+    is_equal: Option<String>,
+
+    /// Test whether the aggregated result covers the entire active address
+    /// space (0.0.0.0/0 and/or ::/0). Exits 0 if true, 1 if false, 2 on error.
+    /// Silent by default; use --explain for uncovered blocks or --json for
+    /// JSON output.
+    #[arg(long)]
+    is_universal: bool,
 
     /// Compare two files and show differences (requires exactly two input
     /// files). Exit status is 1 when differences are found, 0 when the inputs
@@ -1675,6 +1709,93 @@ fn run_queries(
     Ok((matched, total))
 }
 
+/// Set-relation predicate selected on the CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Predicate<'a> {
+    Subset(&'a str),
+    Superset(&'a str),
+    Disjoint(&'a str),
+    Equal(&'a str),
+    Universal,
+}
+
+impl Predicate<'_> {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Subset(_) => "is_subset",
+            Self::Superset(_) => "is_superset",
+            Self::Disjoint(_) => "is_disjoint",
+            Self::Equal(_) => "is_equal",
+            Self::Universal => "is_universal",
+        }
+    }
+}
+
+/// Evaluate a binary set-relation predicate between `main` and `other` for one
+/// address family, returning `(holds, violations)` (computing `violations` only
+/// when `need_violations && !holds`).
+fn eval_binary_predicate<T: Integer>(
+    pred: Predicate<'_>,
+    main: &RangeSetBlaze<T>,
+    other: &RangeSetBlaze<T>,
+    need_violations: bool,
+) -> (bool, RangeSetBlaze<T>) {
+    let holds = match pred {
+        Predicate::Subset(_) => main.is_subset(other),
+        Predicate::Superset(_) => main.is_superset(other),
+        Predicate::Disjoint(_) => main.is_disjoint(other),
+        Predicate::Equal(_) => main == other,
+        Predicate::Universal => main.is_universal(),
+    };
+    if holds || !need_violations {
+        return (holds, RangeSetBlaze::new());
+    }
+    let violations = match pred {
+        Predicate::Subset(_) => subtract_range_sets(main.clone(), other.clone()),
+        Predicate::Superset(_) => subtract_range_sets(other.clone(), main.clone()),
+        Predicate::Disjoint(_) => intersect_range_sets(main.clone(), other.clone()),
+        Predicate::Equal(_) => multiway_xor(vec![main.clone(), other.clone()]),
+        Predicate::Universal => invert_range_set(main.clone()),
+    };
+    (false, violations)
+}
+
+/// Write predicate output (JSON and/or `--explain` violating blocks) to `out`.
+#[allow(clippy::too_many_arguments)]
+fn write_predicate_output(
+    pred: Predicate<'_>,
+    holds: bool,
+    viol_v4: &RangeSetBlaze<u32>,
+    viol_v6: &RangeSetBlaze<u128>,
+    explain: bool,
+    quiet: bool,
+    json: bool,
+    out_fmt: OutputFormat,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    if quiet {
+        return Ok(());
+    }
+    if json {
+        out.write_all(b"{\n")?;
+        writeln!(out, "  \"predicate\": \"{}\",", pred.name())?;
+        if explain {
+            writeln!(out, "  \"result\": {},", holds)?;
+            write_json_range_set_member::<NetblockV4>("violations4", viol_v4, out_fmt, out)?;
+            out.write_all(b",\n")?;
+            write_json_range_set_member::<NetblockV6>("violations6", viol_v6, out_fmt, out)?;
+            out.write_all(b"\n}\n")?;
+        } else {
+            writeln!(out, "  \"result\": {}", holds)?;
+            out.write_all(b"}\n")?;
+        }
+    } else if explain && !holds {
+        write_range_set::<NetblockV4>(viol_v4, out_fmt, out)?;
+        write_range_set::<NetblockV6>(viol_v6, out_fmt, out)?;
+    }
+    Ok(())
+}
+
 /// Compare two sorted, deduplicated lists and write differences to `out`.
 /// Lines only in `old` are prefixed with "- ", lines only in `new` with "+ ".
 /// Each emitted netblock is rendered using `fmt`.
@@ -2740,12 +2861,23 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     // --diff-aggregated implies diff mode
     let diff_mode = cli.diff || cli.diff_aggregated;
     let query_mode = !cli.contains.is_empty() || !cli.lookup.is_empty();
+    let pred_count = [
+        cli.is_subset.is_some(),
+        cli.is_superset.is_some(),
+        cli.is_disjoint.is_some(),
+        cli.is_equal.is_some(),
+        cli.is_universal,
+    ]
+    .iter()
+    .filter(|&&b| b)
+    .count();
+    let predicate_mode = pred_count > 0;
 
-    // In diff and query modes every failure must be distinguishable from
-    // "differences found" / "query miss" (exit 1), so errors exit with 2.
+    // In diff, query, and predicate modes every failure must be distinguishable
+    // from "differences found" / "miss" / "false" (exit 1), so errors exit with 2.
     let err_code = if diff_mode {
         EXIT_DIFF_ERROR
-    } else if query_mode {
+    } else if query_mode || predicate_mode {
         EXIT_QUERY_ERROR
     } else {
         EXIT_ERROR
@@ -2792,17 +2924,30 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     if cli.invert && cli.gaps {
         return Ok(fail(err_code, "--invert and --gaps cannot be used together"));
     }
+    if pred_count > 1 {
+        return Ok(fail(
+            err_code,
+            "--is-subset, --is-superset, --is-disjoint, --is-equal, and --is-universal are mutually exclusive",
+        ));
+    }
+    if predicate_mode && query_mode {
+        return Ok(fail(err_code, "--is-* predicates cannot be combined with --contains/--lookup"));
+    }
     if !cli.contains.is_empty() && !cli.lookup.is_empty() {
         return Ok(fail(err_code, "--contains and --lookup cannot be used together"));
     }
-    if diff_mode && (query_mode || cli.explain || cli.quiet) {
+    if diff_mode && (query_mode || predicate_mode || cli.explain || cli.quiet) {
         return Ok(fail(
             err_code,
-            "--diff/--diff-aggregated cannot be combined with --contains/--lookup/--explain/--quiet",
+            "--diff/--diff-aggregated cannot be combined with \
+             --contains/--lookup/--is-*/--explain/--quiet",
         ));
     }
-    if (cli.explain || cli.quiet) && !query_mode {
-        return Ok(fail(err_code, "--explain and --quiet require --contains or --lookup"));
+    if (cli.explain || cli.quiet) && !query_mode && !predicate_mode {
+        return Ok(fail(
+            err_code,
+            "--explain and --quiet require --contains, --lookup, or an --is-* predicate",
+        ));
     }
     if diff_mode && (cli.invert || cli.gaps || !cli.within.is_empty()) {
         return Ok(fail(
@@ -2980,6 +3125,20 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         };
     }
 
+    let predicate = if let Some(path) = cli.is_subset.as_deref() {
+        Some(Predicate::Subset(path))
+    } else if let Some(path) = cli.is_superset.as_deref() {
+        Some(Predicate::Superset(path))
+    } else if let Some(path) = cli.is_disjoint.as_deref() {
+        Some(Predicate::Disjoint(path))
+    } else if let Some(path) = cli.is_equal.as_deref() {
+        Some(Predicate::Equal(path))
+    } else if cli.is_universal {
+        Some(Predicate::Universal)
+    } else {
+        None
+    };
+
     let agg_res = run_aggregate(
         &cli,
         in_fmt,
@@ -2988,8 +3147,9 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         field_opts.as_ref(),
         within_bounds,
         inline_queries,
+        predicate,
     );
-    if query_mode {
+    if query_mode || predicate_mode {
         return match agg_res {
             Ok(code) => Ok(code),
             Err(e) if is_broken_pipe(e.as_ref()) => Ok(ExitCode::SUCCESS),
@@ -3131,6 +3291,7 @@ fn run_diff(
 // Normal mode — aggregate (with optional exclude / intersect)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn run_aggregate(
     cli: &Cli,
     in_fmt: InputFormat,
@@ -3139,6 +3300,7 @@ fn run_aggregate(
     field_opts: Option<&FieldOptions>,
     within_bounds: Option<(RangeSetBlaze<u32>, RangeSetBlaze<u128>)>,
     inline_queries: Option<Vec<QueryTarget>>,
+    predicate: Option<Predicate<'_>>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let accept_v4 = cli.accept_v4();
     let accept_v6 = cli.accept_v6();
@@ -3459,6 +3621,97 @@ fn run_aggregate(
 
         let ok = if is_contains { matched == total } else { matched > 0 };
         return Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(EXIT_QUERY_MISS) });
+    }
+
+    if let Some(pred) = predicate {
+        // Any unreadable input file must surface as an error (exit 2) rather
+        // than evaluating the predicate against a partial set.
+        if failed_files > 0 {
+            return Ok(ExitCode::from(EXIT_QUERY_ERROR));
+        }
+
+        let need_violations = cli.explain && !cli.quiet;
+        let (holds, viol_v4, viol_v6) = match pred {
+            Predicate::Universal => {
+                // Check families explicitly requested via -4/-6, or families
+                // present in the input when neither flag was given. Empty input
+                // with neither flag is not universal.
+                let check_v4 = cli.ipv4_only || (!cli.ipv6_only && v4_before > 0);
+                let check_v6 = cli.ipv6_only || (!cli.ipv4_only && v6_before > 0);
+                if !check_v4 && !check_v6 {
+                    let v4 = if need_violations {
+                        invert_range_set(RangeSetBlaze::<u32>::new())
+                    } else {
+                        RangeSetBlaze::new()
+                    };
+                    let v6 = if need_violations {
+                        invert_range_set(RangeSetBlaze::<u128>::new())
+                    } else {
+                        RangeSetBlaze::new()
+                    };
+                    (false, v4, v6)
+                } else {
+                    let (ok4, v4) = if check_v4 {
+                        eval_binary_predicate(
+                            pred,
+                            &result_v4,
+                            &RangeSetBlaze::new(),
+                            need_violations,
+                        )
+                    } else {
+                        (true, RangeSetBlaze::new())
+                    };
+                    let (ok6, v6) = if check_v6 {
+                        eval_binary_predicate(
+                            pred,
+                            &result_v6,
+                            &RangeSetBlaze::new(),
+                            need_violations,
+                        )
+                    } else {
+                        (true, RangeSetBlaze::new())
+                    };
+                    (ok4 && ok6, v4, v6)
+                }
+            }
+            Predicate::Subset(path)
+            | Predicate::Superset(path)
+            | Predicate::Disjoint(path)
+            | Predicate::Equal(path) => {
+                let (other_v4, other_v6) = read_single_aux_set(cli, path, false, None)?;
+                let (ok4, v4) = if accept_v4 {
+                    eval_binary_predicate(pred, &result_v4, &other_v4, need_violations)
+                } else {
+                    (true, RangeSetBlaze::new())
+                };
+                let (ok6, v6) = if accept_v6 {
+                    eval_binary_predicate(pred, &result_v6, &other_v6, need_violations)
+                } else {
+                    (true, RangeSetBlaze::new())
+                };
+                (ok4 && ok6, v4, v6)
+            }
+        };
+
+        write_predicate_output(
+            pred,
+            holds,
+            &viol_v4,
+            &viol_v6,
+            cli.explain,
+            cli.quiet,
+            cli.json,
+            out_fmt,
+            &mut stdout,
+        )?;
+        stdout.flush()?;
+
+        if cli.stats {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "Predicate: {}  Result: {}", pred.name(), holds);
+        }
+
+        return Ok(if holds { ExitCode::SUCCESS } else { ExitCode::from(EXIT_QUERY_MISS) });
     }
 
     if cli.json {
