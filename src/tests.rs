@@ -2311,3 +2311,156 @@ fn subtract_many_excludes_from_slash8_is_exact() {
         assert!(!rem.contains(h));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Featureset 1: --invert, --gaps, --within
+// ---------------------------------------------------------------------------
+
+#[test]
+fn invert_range_set_v4_edges() {
+    let empty_inv = invert_range_set(RangeSetBlaze::<u32>::new());
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV4>(empty_inv.into_ranges())),
+        ["0.0.0.0/0"]
+    );
+
+    let full_inv = invert_range_set(build_range_set(l4(&["0.0.0.0/0"])));
+    assert!(full_inv.is_empty());
+
+    let half_inv = invert_range_set(build_range_set(l4(&["0.0.0.0/1"])));
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV4>(half_inv.into_ranges())),
+        ["128.0.0.0/1"]
+    );
+
+    let zero_inv = invert_range_set(build_range_set(l4(&["0.0.0.0/32"])));
+    assert_eq!(zero_inv.first(), Some(1));
+    assert_eq!(zero_inv.last(), Some(u32::MAX));
+    assert_eq!(zero_inv.len(), (1u64 << 32) - 1);
+
+    let max_inv = invert_range_set(build_range_set(l4(&["255.255.255.255/32"])));
+    assert_eq!(max_inv.first(), Some(0));
+    assert_eq!(max_inv.last(), Some(u32::MAX - 1));
+    assert_eq!(max_inv.len(), (1u64 << 32) - 1);
+}
+
+#[test]
+fn invert_range_set_v6_edges() {
+    let empty_inv = invert_range_set(RangeSetBlaze::<u128>::new());
+    assert_eq!(strs(&sorted_ranges_to_netblocks::<NetblockV6>(empty_inv.into_ranges())), ["::/0"]);
+
+    let full_inv = invert_range_set(build_range_set(l6(&["::/0"])));
+    assert!(full_inv.is_empty());
+
+    let half_inv = invert_range_set(build_range_set(l6(&["::/1"])));
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV6>(half_inv.into_ranges())),
+        ["8000::/1"]
+    );
+}
+
+#[test]
+fn gaps_of_range_set_v4_and_v6() {
+    // Empty or single contiguous range has no interior gaps
+    assert!(gaps_of_range_set(RangeSetBlaze::<u32>::new()).is_empty());
+    assert!(gaps_of_range_set(build_range_set(l4(&["10.0.0.0/24", "10.0.1.0/24"]))).is_empty());
+
+    // Interior holes between disjoint ranges
+    let set = build_range_set(l4(&["10.0.0.0/24", "10.0.2.0/24", "10.0.4.0/24"]));
+    let gaps = gaps_of_range_set(set);
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV4>(gaps.into_ranges())),
+        ["10.0.1.0/24", "10.0.3.0/24"]
+    );
+
+    // Extreme endpoints: 0.0.0.0 and 255.255.255.255 leave 0.0.0.1..=255.255.255.254
+    let extremes = build_range_set(l4(&["0.0.0.0/32", "255.255.255.255/32"]));
+    let ext_gaps = gaps_of_range_set(extremes);
+    assert_eq!(ext_gaps.first(), Some(1));
+    assert_eq!(ext_gaps.last(), Some(u32::MAX - 1));
+    assert_eq!(ext_gaps.len(), (1u64 << 32) - 2);
+
+    // IPv6 gaps
+    let set6 = build_range_set(l6(&["2001:db8:0::/48", "2001:db8:2::/48"]));
+    let gaps6 = gaps_of_range_set(set6);
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV6>(gaps6.into_ranges())),
+        ["2001:db8:1::/48"]
+    );
+}
+
+#[test]
+fn parse_within_specs_accepts_all_formats_and_rejects_bad_input() {
+    let specs = vec![
+        "10.0.0.0/24".to_string(),
+        "10.0.1.0-10.0.1.255".to_string(),
+        "192.168.1.0/255.255.255.0".to_string(),
+        "2001:db8::/32".to_string(),
+    ];
+    let (w4, w6) = parse_within_specs(&specs, false, true, true).unwrap();
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV4>(w4.into_ranges())),
+        ["10.0.0.0/23", "192.168.1.0/24"]
+    );
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV6>(w6.into_ranges())),
+        ["2001:db8::/32"]
+    );
+
+    // Rejects wrong family when gated
+    assert!(parse_within_specs(&["2001:db8::/32".to_string()], false, true, false).is_err());
+    assert!(parse_within_specs(&["10.0.0.0/8".to_string()], false, false, true).is_err());
+
+    // Rejects non-canonical when --ignore-invalid is set
+    assert!(parse_within_specs(&["10.0.0.5/24".to_string()], true, true, true).is_err());
+    assert!(parse_within_specs(&["10.0.0.5/24".to_string()], false, true, true).is_ok());
+
+    // Rejects empty / garbage
+    assert!(parse_within_specs(&["".to_string()], false, true, true).is_err());
+    assert!(parse_within_specs(&["not-an-ip".to_string()], false, true, true).is_err());
+}
+
+#[test]
+fn cli_parses_invert_gaps_and_repeatable_within() {
+    let c = Cli::try_parse_from([
+        "raggre",
+        "-4",
+        "--invert",
+        "--within",
+        "10.0.0.0/8",
+        "--within",
+        "172.16.0.0/12",
+    ])
+    .unwrap();
+    assert!(c.invert);
+    assert!(!c.gaps);
+    assert_eq!(c.within, ["10.0.0.0/8", "172.16.0.0/12"]);
+
+    let g = Cli::try_parse_from(["raggre", "-4", "--gaps"]).unwrap();
+    assert!(g.gaps);
+    assert!(!g.invert);
+}
+
+#[test]
+fn property_invert_is_involution_and_gaps_partition_span() {
+    let mut rng = StdRng::seed_from_u64(0x147E_A76A);
+    for _ in 0..1000 {
+        let blocks = rand_set_v4(&mut rng, 8);
+        let set = build_range_set(blocks);
+
+        // Double complement equals the original set.
+        let double_inv = invert_range_set(invert_range_set(set.clone()));
+        assert_eq!(double_inv, set);
+
+        // Gaps are disjoint from the set and together tile first..=last.
+        let gaps = gaps_of_range_set(set.clone());
+        assert!(set.is_disjoint(&gaps));
+        if let (Some(first), Some(last)) = (set.first(), set.last()) {
+            let combined = &set | &gaps;
+            let expected = RangeSetBlaze::from_iter([first..=last]);
+            assert_eq!(combined, expected);
+        } else {
+            assert!(gaps.is_empty());
+        }
+    }
+}

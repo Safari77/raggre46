@@ -1,5 +1,5 @@
 use clap::Parser;
-use range_set_blaze::{CheckSortedDisjoint, Integer, RangeSetBlaze, UIntPlusOne};
+use range_set_blaze::{CheckSortedDisjoint, Integer, RangeOnce, RangeSetBlaze, UIntPlusOne};
 use std::error::Error;
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
@@ -120,6 +120,29 @@ struct Cli {
     /// --csv-field-number/--csv-field-name options (one of them is required)
     #[arg(long, value_name = "FILE")]
     intersect_csv: Option<String>,
+
+    /// Output the complement of the aggregated result (all addresses not in the
+    /// result). With --within, computes `within \ result` instead of inverting
+    /// across the full /0 space. When neither -4 nor -6 is specified, only
+    /// address families present in the input are inverted. Cannot be combined
+    /// with --gaps or --diff/--diff-aggregated.
+    #[arg(long)]
+    invert: bool,
+
+    /// Output uncovered interior gaps strictly between the first and last
+    /// covered address of each address family. With --within, restricts input
+    /// to --within before computing interior gaps. Cannot be combined with
+    /// --invert or --diff/--diff-aggregated.
+    #[arg(long)]
+    gaps: bool,
+
+    /// Restrict output to addresses within the given CIDR, bare IP, netmask, or
+    /// start-end range (repeatable). Standalone, acts as an inline intersection;
+    /// with --invert, computes `within \ result`; with --gaps, finds interior
+    /// gaps inside the bounded space. Cannot be combined with
+    /// --diff/--diff-aggregated.
+    #[arg(long, value_name = "SPEC")]
+    within: Vec<String>,
 
     /// Compare two files and show differences (requires exactly two input
     /// files). Exit status is 1 when differences are found, 0 when the inputs
@@ -1273,6 +1296,53 @@ fn intersect_range_sets<T: Integer>(a: RangeSetBlaze<T>, b: RangeSetBlaze<T>) ->
     RangeSetBlaze::from_sorted_disjoint(a.into_ranges() & b.into_ranges())
 }
 
+/// Return the complement of `set` over the full integer domain
+/// (`T::min_value()..=T::max_value()`).
+fn invert_range_set<T: Integer>(set: RangeSetBlaze<T>) -> RangeSetBlaze<T> {
+    RangeSetBlaze::from_sorted_disjoint(!set.into_ranges())
+}
+
+/// Return the uncovered interior gaps strictly between `set.first()` and
+/// `set.last()`. Returns an empty set when fewer than two disjoint ranges exist.
+fn gaps_of_range_set<T: Integer>(set: RangeSetBlaze<T>) -> RangeSetBlaze<T> {
+    if set.ranges_len() < 2 {
+        return RangeSetBlaze::new();
+    }
+    let (Some(first), Some(last)) = (set.first(), set.last()) else {
+        return RangeSetBlaze::new();
+    };
+    RangeSetBlaze::from_sorted_disjoint(RangeOnce::new(first..=last) - set.into_ranges())
+}
+
+/// Parse repeatable `--within` specifications (accepting every format under
+/// `InputFormat::Any`) into per-family bounding `RangeSetBlaze` sets.
+fn parse_within_specs(
+    specs: &[String],
+    ignore_invalid: bool,
+    accept_v4: bool,
+    accept_v6: bool,
+) -> Result<(RangeSetBlaze<u32>, RangeSetBlaze<u128>), String> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for spec in specs {
+        let trimmed = trim_ws(spec);
+        if trimmed.is_empty()
+            || !process_line(
+                trimmed,
+                InputFormat::Any,
+                ignore_invalid,
+                accept_v4,
+                accept_v6,
+                &mut v4,
+                &mut v6,
+            )
+        {
+            return Err(format!("invalid --within specification: {:?}", spec));
+        }
+    }
+    Ok((build_range_set(v4), build_range_set(v6)))
+}
+
 /// Compare two sorted, deduplicated lists and write differences to `out`.
 /// Lines only in `old` are prefixed with "- ", lines only in `new` with "+ ".
 /// Each emitted netblock is rendered using `fmt`.
@@ -2329,6 +2399,15 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
              --exclude/--exclude-csv/--intersect/--intersect-csv",
         ));
     }
+    if cli.invert && cli.gaps {
+        return Ok(fail(err_code, "--invert and --gaps cannot be used together"));
+    }
+    if diff_mode && (cli.invert || cli.gaps || !cli.within.is_empty()) {
+        return Ok(fail(
+            err_code,
+            "--diff/--diff-aggregated cannot be combined with --invert/--gaps/--within",
+        ));
+    }
     if diff_mode && cli.input.len() != 2 {
         return Ok(fail(err_code, "--diff/--diff-aggregated requires exactly two input files"));
     }
@@ -2447,6 +2526,17 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         OutputFormat::Cidr
     };
 
+    // Parse and validate --within bounds up front before reading large inputs.
+    let within_bounds = if cli.within.is_empty() {
+        None
+    } else {
+        match parse_within_specs(&cli.within, cli.ignore_invalid, cli.accept_v4(), cli.accept_v6())
+        {
+            Ok(bounds) => Some(bounds),
+            Err(e) => return Ok(fail(err_code, &e)),
+        }
+    };
+
     if diff_mode {
         let [old_path, new_path] = cli.input.as_slice() else {
             return Ok(fail(err_code, "--diff/--diff-aggregated requires exactly two input files"));
@@ -2471,7 +2561,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         };
     }
 
-    run_aggregate(&cli, in_fmt, out_fmt, csv_opts.as_ref(), field_opts.as_ref())
+    run_aggregate(&cli, in_fmt, out_fmt, csv_opts.as_ref(), field_opts.as_ref(), within_bounds)
 }
 
 // ---------------------------------------------------------------------------
@@ -2609,6 +2699,7 @@ fn run_aggregate(
     out_fmt: OutputFormat,
     csv_opts: Option<&CsvOptions>,
     field_opts: Option<&FieldOptions>,
+    within_bounds: Option<(RangeSetBlaze<u32>, RangeSetBlaze<u128>)>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let accept_v4 = cli.accept_v4();
     let accept_v6 = cli.accept_v6();
@@ -2707,6 +2798,46 @@ fn run_aggregate(
         }
         if accept_v6 {
             result_v6 = intersect_range_sets(result_v6, isect_v6);
+        }
+    }
+
+    // Apply --within, --invert, and --gaps after --exclude / --intersect.
+    if cli.invert {
+        if let Some((within_v4, within_v6)) = within_bounds {
+            if accept_v4 {
+                result_v4 = subtract_range_sets(within_v4, result_v4);
+            }
+            if accept_v6 {
+                result_v6 = subtract_range_sets(within_v6, result_v6);
+            }
+        } else {
+            // Invert families explicitly requested via -4/-6 (even when empty),
+            // or families present in the input when neither flag was given.
+            let invert_v4 = cli.ipv4_only || (!cli.ipv6_only && v4_before > 0);
+            let invert_v6 = cli.ipv6_only || (!cli.ipv4_only && v6_before > 0);
+            if invert_v4 {
+                result_v4 = invert_range_set(result_v4);
+            }
+            if invert_v6 {
+                result_v6 = invert_range_set(result_v6);
+            }
+        }
+    } else {
+        if let Some((within_v4, within_v6)) = within_bounds {
+            if accept_v4 {
+                result_v4 = intersect_range_sets(result_v4, within_v4);
+            }
+            if accept_v6 {
+                result_v6 = intersect_range_sets(result_v6, within_v6);
+            }
+        }
+        if cli.gaps {
+            if accept_v4 {
+                result_v4 = gaps_of_range_set(result_v4);
+            }
+            if accept_v6 {
+                result_v6 = gaps_of_range_set(result_v6);
+            }
         }
     }
 

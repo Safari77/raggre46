@@ -443,6 +443,131 @@ run
 raggre -4 --csv-field-number 0 < /dev/null 2>/dev/null && fail "--csv-field-number 0 should be rejected"
 
 # ---------------------------------------------------------------------------
+# --invert, --gaps, and --within (Featureset 1)
+# ---------------------------------------------------------------------------
+
+if [ ! -f test_invert_gaps_v4.txt ]; then
+  echo test_invert_gaps_v4.txt missing
+  exit 1
+fi
+if [ ! -f test_invert_gaps_v6.txt ]; then
+  echo test_invert_gaps_v6.txt missing
+  exit 1
+fi
+
+# --invert basic v4 & v6
+run
+_RESULT=$(printf '0.0.0.0/1\n' | raggre -4 --invert)
+[ "${_RESULT}" = "128.0.0.0/1" ] || fail "--invert 0.0.0.0/1: got '${_RESULT}'"
+
+run
+_RESULT=$(printf '0.0.0.0/0\n' | raggre -4 --invert)
+[ -z "${_RESULT}" ] || fail "--invert 0.0.0.0/0 should be empty, got '${_RESULT}'"
+
+run
+_RESULT=$(raggre -4 --invert < /dev/null)
+[ "${_RESULT}" = "0.0.0.0/0" ] || fail "--invert empty -4: got '${_RESULT}'"
+
+run
+_RESULT=$(printf '::/1\n' | raggre -6 --invert)
+[ "${_RESULT}" = "8000::/1" ] || fail "--invert ::/1: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre -6 --invert < /dev/null)
+[ "${_RESULT}" = "::/0" ] || fail "--invert empty -6: got '${_RESULT}'"
+
+# --invert double complement round-trips to original aggregated set
+run
+_ORIG="${_TMPDIR}/inv4_orig.out"
+_RT="${_TMPDIR}/inv4_rt.out"
+raggre -4 test_invert_gaps_v4.txt > "${_ORIG}"
+raggre -4 --invert test_invert_gaps_v4.txt | raggre -4 --invert > "${_RT}"
+cmp "${_ORIG}" "${_RT}" || fail "--invert v4 round-trip mismatch"
+
+run
+_ORIG="${_TMPDIR}/inv6_orig.out"
+_RT="${_TMPDIR}/inv6_rt.out"
+raggre -6 test_invert_gaps_v6.txt > "${_ORIG}"
+raggre -6 --invert test_invert_gaps_v6.txt | raggre -6 --invert > "${_RT}"
+cmp "${_ORIG}" "${_RT}" || fail "--invert v6 round-trip mismatch"
+
+# --invert without -4/-6 does not emit ::/0 for IPv4-only input, but -4 -6 does
+run
+raggre --invert test_invert_gaps_v4.txt | grep -qx '::/0' && fail "--invert on v4-only input should not emit ::/0"
+
+run
+raggre -4 -6 --invert test_invert_gaps_v4.txt | grep -qx '::/0' || fail "-4 -6 --invert should emit ::/0 when IPv6 is empty"
+
+# --within standalone (single, repeatable, and range form)
+run
+_RESULT=$(raggre -4 --within 10.0.0.0/16 test_invert_gaps_v4.txt)
+_EXPECTED=$(printf '10.0.0.0/24\n10.0.2.0/24\n10.0.4.0/24')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--within 10.0.0.0/16: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre -4 --within 10.0.0.0/24 --within 192.168.1.0/24 test_invert_gaps_v4.txt)
+_EXPECTED=$(printf '10.0.0.0/24\n192.168.1.0/24')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "repeatable --within: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre -4 --within 10.0.0.0-10.0.2.255 test_invert_gaps_v4.txt)
+_EXPECTED=$(printf '10.0.0.0/24\n10.0.2.0/24')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--within range form: got '${_RESULT}'"
+
+# --invert combined with --within computes `within \ input`
+run
+_RESULT=$(raggre -4 --invert --within 10.0.0.0/21 --output-range test_invert_gaps_v4.txt)
+_EXPECTED=$(printf '10.0.1.0-10.0.1.255\n10.0.3.0-10.0.3.255\n10.0.5.0-10.0.7.255')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--invert --within v4: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre -6 --invert --within 2001:db8::/45 test_invert_gaps_v6.txt)
+_EXPECTED=$(printf '2001:db8:1::/48\n2001:db8:3::/48\n2001:db8:5::/48\n2001:db8:6::/47')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--invert --within v6: got '${_RESULT}'"
+
+# --gaps (interior holes only)
+run
+_RESULT=$(raggre -4 --gaps --within 10.0.0.0/16 test_invert_gaps_v4.txt)
+_EXPECTED=$(printf '10.0.1.0/24\n10.0.3.0/24')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--gaps --within v4: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre -6 --gaps test_invert_gaps_v6.txt)
+_EXPECTED=$(printf '2001:db8:1::/48\n2001:db8:3::/48')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--gaps v6: got '${_RESULT}'"
+
+run
+_RESULT=$(printf '10.0.0.0/24\n10.0.1.0/24\n' | raggre -4 --gaps)
+[ -z "${_RESULT}" ] || fail "--gaps contiguous input should be empty, got '${_RESULT}'"
+
+# --gaps with --json and --stats
+run
+_RESULT=$(raggre -4 --gaps --within 10.0.0.0/16 --json --stats test_invert_gaps_v4.txt)
+echo "${_RESULT}" | grep -q '"10.0.1.0/24"' || fail "--gaps --json missing 10.0.1.0/24: ${_RESULT}"
+
+# Validation errors for --invert, --gaps, --within
+run
+raggre -4 --invert --gaps test_invert_gaps_v4.txt 2>/dev/null && fail "--invert --gaps should fail"
+
+run
+raggre -4 --within not-a-cidr test_invert_gaps_v4.txt 2>/dev/null && fail "invalid --within should fail"
+
+run
+raggre -4 --diff --invert test_invert_gaps_v4.txt test_invert_gaps_v4.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "--diff --invert should exit 2, got ${_RC}"
+
+run
+raggre -4 --diff --gaps test_invert_gaps_v4.txt test_invert_gaps_v4.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "--diff --gaps should exit 2, got ${_RC}"
+
+run
+raggre -4 --diff --within 10.0.0.0/8 test_invert_gaps_v4.txt test_invert_gaps_v4.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "--diff --within should exit 2, got ${_RC}"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 
