@@ -31,6 +31,12 @@ const EXIT_DIFF_FOUND: u8 = 1;
 /// a separate status so callers can tell them apart from "differences found".
 const EXIT_DIFF_ERROR: u8 = 2;
 
+/// --contains/--lookup: query did not match.
+const EXIT_QUERY_MISS: u8 = 1;
+
+/// --contains/--lookup: query could not be evaluated (validation/I/O error).
+const EXIT_QUERY_ERROR: u8 = 2;
+
 // ---------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------
@@ -181,6 +187,34 @@ struct Cli {
     /// --diff/--diff-aggregated.
     #[arg(long, value_name = "SPEC")]
     within: Vec<String>,
+
+    /// Check whether the aggregated result contains every specified IP, CIDR,
+    /// netmask, or range (repeatable). Emits matching queries by default; use
+    /// --explain for match/miss + covering range or gap, -q/--quiet for exit
+    /// status only, or --json for structured output. Exit status: 0 if all
+    /// queries match, 1 if any misses, 2 on error. Cannot be combined with
+    /// --lookup or --diff/--diff-aggregated.
+    #[arg(long, value_name = "SPEC")]
+    contains: Vec<String>,
+
+    /// Batch-lookup queries from FILE (one IP, CIDR, netmask, or range per
+    /// line; repeatable). Emits matching query lines by default (grep-like);
+    /// use --explain for match/miss + covering range or gap, -q/--quiet for
+    /// exit status only, or --json for structured output. Exit status: 0 if at
+    /// least one query matches, 1 if none match, 2 on error. Cannot be combined
+    /// with --contains or --diff/--diff-aggregated.
+    #[arg(long, value_name = "FILE")]
+    lookup: Vec<String>,
+
+    /// Show detailed match/miss explanations (including the covering range or
+    /// uncovered gap) for --contains and --lookup queries.
+    #[arg(long)]
+    explain: bool,
+
+    /// Suppress standard output for --contains and --lookup queries (exit
+    /// status only).
+    #[arg(short = 'q', long)]
+    quiet: bool,
 
     /// Compare two files and show differences (requires exactly two input
     /// files). Exit status is 1 when differences are found, 0 when the inputs
@@ -1402,6 +1436,245 @@ fn parse_within_specs(
     Ok((build_range_set(v4), build_range_set(v6)))
 }
 
+/// Parsed target for `--contains` and `--lookup` queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueryTarget {
+    V4 { raw: String, start: u32, end: u32 },
+    V6 { raw: String, start: u128, end: u128 },
+}
+
+/// Result of evaluating a single query against a `RangeSetBlaze`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueryOutcome<T> {
+    /// Query interval is completely contained in `span` (maximal contiguous range).
+    Match(RangeInclusive<T>),
+    /// Query interval is not fully contained; `gap` is the first uncovered gap.
+    Miss(RangeInclusive<T>),
+}
+
+/// Evaluate whether `start..=end` is fully contained in `set` using
+/// `RangeSetBlaze::range_or_gap_at` in O(log R) time.
+fn eval_range_query<T: Integer>(set: &RangeSetBlaze<T>, start: T, end: T) -> QueryOutcome<T> {
+    let (span, present) = set.range_or_gap_at(start);
+    if present {
+        if *span.end() >= end {
+            QueryOutcome::Match(span)
+        } else {
+            // Partially covered: query starts inside `span` and hits a gap right after it.
+            let (gap, _) = set.range_or_gap_at(span.end().add_one());
+            QueryOutcome::Miss(gap)
+        }
+    } else {
+        QueryOutcome::Miss(span)
+    }
+}
+
+/// Parse a single query specification (IP, CIDR, netmask, or start-end range)
+/// into a `QueryTarget`.
+fn parse_query_spec(
+    raw: &str,
+    ignore_invalid: bool,
+    accept_v4: bool,
+    accept_v6: bool,
+) -> Option<QueryTarget> {
+    let trimmed = trim_ws(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_colon = trimmed.as_bytes().contains(&b':');
+    let try_v4 = accept_v4 && (!accept_v6 || !has_colon);
+    let try_v6 = accept_v6 && (!accept_v4 || has_colon);
+
+    if try_v4 {
+        if let Some((start, end)) = parse_range_v4(trimmed) {
+            return Some(QueryTarget::V4 { raw: trimmed.to_string(), start, end });
+        }
+        if let Some(nb) = parse_netblock_v4(trimmed, InputFormat::Any)
+            && (!ignore_invalid || nb.is_canonical())
+        {
+            let (start, end) = nb.to_range_endpoints();
+            return Some(QueryTarget::V4 { raw: trimmed.to_string(), start, end });
+        }
+    }
+    if try_v6 {
+        if let Some((start, end)) = parse_range_v6(trimmed) {
+            return Some(QueryTarget::V6 { raw: trimmed.to_string(), start, end });
+        }
+        if let Some(nb) = parse_netblock_v6(trimmed, InputFormat::Any)
+            && (!ignore_invalid || nb.is_canonical())
+        {
+            let (start, end) = nb.to_range_endpoints();
+            return Some(QueryTarget::V6 { raw: trimmed.to_string(), start, end });
+        }
+    }
+    None
+}
+
+/// Parse inline `--contains` specifications, failing on any invalid entry.
+fn parse_contains_specs(
+    specs: &[String],
+    ignore_invalid: bool,
+    accept_v4: bool,
+    accept_v6: bool,
+) -> Result<Vec<QueryTarget>, String> {
+    let mut queries = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let Some(q) = parse_query_spec(spec, ignore_invalid, accept_v4, accept_v6) else {
+            return Err(format!("invalid --contains specification: {:?}", spec));
+        };
+        queries.push(q);
+    }
+    Ok(queries)
+}
+
+/// Read batch `--lookup` query targets from a `BufRead` source.
+/// Blank lines, invalid UTF-8 lines, and unparseable lines are skipped cleanly
+/// (mirroring `read_netblocks` behavior for invalid UTF-8).
+fn read_lookup_queries(
+    reader: &mut dyn BufRead,
+    ignore_invalid: bool,
+    accept_v4: bool,
+    accept_v6: bool,
+) -> io::Result<Vec<QueryTarget>> {
+    const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+    let mut queries = Vec::new();
+    let mut buf = Vec::with_capacity(256);
+    let mut first_line = true;
+
+    loop {
+        buf.clear();
+        let bytes_read = reader.read_until(b'\n', &mut buf)?;
+        if bytes_read == 0 {
+            break;
+        }
+        let slice = if first_line {
+            first_line = false;
+            buf.strip_prefix(&BOM).unwrap_or(&buf)
+        } else {
+            &buf
+        };
+        let Ok(line_str) = std::str::from_utf8(slice) else {
+            continue;
+        };
+        let trimmed = trim_ws(line_str);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(q) = parse_query_spec(trimmed, ignore_invalid, accept_v4, accept_v6) {
+            queries.push(q);
+        }
+    }
+    Ok(queries)
+}
+
+/// Evaluate and emit `--contains` / `--lookup` queries against `result_v4` /
+/// `result_v6`, returning `(matched_count, total_count)`.
+#[allow(clippy::too_many_arguments)]
+fn run_queries(
+    queries: &[QueryTarget],
+    result_v4: &RangeSetBlaze<u32>,
+    result_v6: &RangeSetBlaze<u128>,
+    explain: bool,
+    quiet: bool,
+    json: bool,
+    out: &mut impl Write,
+) -> io::Result<(usize, usize)> {
+    let mut matched = 0usize;
+    let total = queries.len();
+
+    if json && !quiet {
+        out.write_all(b"{\n  \"matches\": [")?;
+        if !queries.is_empty() {
+            out.write_all(b"\n")?;
+        }
+    }
+
+    for (idx, query) in queries.iter().enumerate() {
+        let (raw, is_match, span_str) = match query {
+            QueryTarget::V4 { raw, start, end } => {
+                match eval_range_query(result_v4, *start, *end) {
+                    QueryOutcome::Match(span) => (
+                        raw.as_str(),
+                        true,
+                        format!(
+                            "{}-{}",
+                            Ipv4Addr::from(*span.start()),
+                            Ipv4Addr::from(*span.end())
+                        ),
+                    ),
+                    QueryOutcome::Miss(gap) => (
+                        raw.as_str(),
+                        false,
+                        format!("{}-{}", Ipv4Addr::from(*gap.start()), Ipv4Addr::from(*gap.end())),
+                    ),
+                }
+            }
+            QueryTarget::V6 { raw, start, end } => {
+                match eval_range_query(result_v6, *start, *end) {
+                    QueryOutcome::Match(span) => (
+                        raw.as_str(),
+                        true,
+                        format!(
+                            "{}-{}",
+                            Ipv6Addr::from(*span.start()),
+                            Ipv6Addr::from(*span.end())
+                        ),
+                    ),
+                    QueryOutcome::Miss(gap) => (
+                        raw.as_str(),
+                        false,
+                        format!("{}-{}", Ipv6Addr::from(*gap.start()), Ipv6Addr::from(*gap.end())),
+                    ),
+                }
+            }
+        };
+
+        if is_match {
+            matched += 1;
+        }
+
+        if quiet {
+            continue;
+        }
+
+        if json {
+            if idx > 0 {
+                out.write_all(b",\n")?;
+            }
+            let span_key = if is_match { "range" } else { "gap" };
+            write!(
+                out,
+                "    {{\n      \"query\": \"{}\",\n      \"matched\": {},\n      \"{}\": \"{}\"\n    }}",
+                json_escape(raw),
+                is_match,
+                span_key,
+                span_str
+            )?;
+        } else if explain {
+            let status = if is_match { "match" } else { "miss" };
+            writeln!(out, "{}\t{}\t{}", raw, status, span_str)?;
+        } else if is_match {
+            writeln!(out, "{}", raw)?;
+        }
+    }
+
+    if json && !quiet {
+        let missed = total - matched;
+        if !queries.is_empty() {
+            out.write_all(b"\n  ],\n")?;
+        } else {
+            out.write_all(b"],\n")?;
+        }
+        writeln!(
+            out,
+            "  \"summary\": {{\n    \"total\": {},\n    \"matched\": {},\n    \"missed\": {}\n  }}\n}}",
+            total, matched, missed
+        )?;
+    }
+
+    Ok((matched, total))
+}
+
 /// Compare two sorted, deduplicated lists and write differences to `out`.
 /// Lines only in `old` are prefixed with "- ", lines only in `new` with "+ ".
 /// Each emitted netblock is rendered using `fmt`.
@@ -2466,10 +2739,17 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
 
     // --diff-aggregated implies diff mode
     let diff_mode = cli.diff || cli.diff_aggregated;
+    let query_mode = !cli.contains.is_empty() || !cli.lookup.is_empty();
 
-    // In diff mode every failure must be distinguishable from "differences
-    // found", so validation errors use EXIT_DIFF_ERROR there.
-    let err_code = if diff_mode { EXIT_DIFF_ERROR } else { EXIT_ERROR };
+    // In diff and query modes every failure must be distinguishable from
+    // "differences found" / "query miss" (exit 1), so errors exit with 2.
+    let err_code = if diff_mode {
+        EXIT_DIFF_ERROR
+    } else if query_mode {
+        EXIT_QUERY_ERROR
+    } else {
+        EXIT_ERROR
+    };
 
     // Validate --diff and --diff-aggregated are not combined: --diff compares
     // prefixes as-is while --diff-aggregated merges them first, so accepting
@@ -2511,6 +2791,18 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
     if cli.invert && cli.gaps {
         return Ok(fail(err_code, "--invert and --gaps cannot be used together"));
+    }
+    if !cli.contains.is_empty() && !cli.lookup.is_empty() {
+        return Ok(fail(err_code, "--contains and --lookup cannot be used together"));
+    }
+    if diff_mode && (query_mode || cli.explain || cli.quiet) {
+        return Ok(fail(
+            err_code,
+            "--diff/--diff-aggregated cannot be combined with --contains/--lookup/--explain/--quiet",
+        ));
+    }
+    if (cli.explain || cli.quiet) && !query_mode {
+        return Ok(fail(err_code, "--explain and --quiet require --contains or --lookup"));
     }
     if diff_mode && (cli.invert || cli.gaps || !cli.within.is_empty()) {
         return Ok(fail(
@@ -2649,6 +2941,21 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         }
     };
 
+    // Parse and validate inline --contains queries up front before reading inputs.
+    let inline_queries = if cli.contains.is_empty() {
+        None
+    } else {
+        match parse_contains_specs(
+            &cli.contains,
+            cli.ignore_invalid,
+            cli.accept_v4(),
+            cli.accept_v6(),
+        ) {
+            Ok(q) => Some(q),
+            Err(e) => return Ok(fail(err_code, &e)),
+        }
+    };
+
     if diff_mode {
         let [old_path, new_path] = cli.input.as_slice() else {
             return Ok(fail(err_code, "--diff/--diff-aggregated requires exactly two input files"));
@@ -2673,7 +2980,26 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
         };
     }
 
-    run_aggregate(&cli, in_fmt, out_fmt, csv_opts.as_ref(), field_opts.as_ref(), within_bounds)
+    let agg_res = run_aggregate(
+        &cli,
+        in_fmt,
+        out_fmt,
+        csv_opts.as_ref(),
+        field_opts.as_ref(),
+        within_bounds,
+        inline_queries,
+    );
+    if query_mode {
+        return match agg_res {
+            Ok(code) => Ok(code),
+            Err(e) if is_broken_pipe(e.as_ref()) => Ok(ExitCode::SUCCESS),
+            Err(e) => {
+                eprintln!("error: {}", e);
+                Ok(ExitCode::from(EXIT_QUERY_ERROR))
+            }
+        };
+    }
+    agg_res
 }
 
 // ---------------------------------------------------------------------------
@@ -2812,9 +3138,11 @@ fn run_aggregate(
     csv_opts: Option<&CsvOptions>,
     field_opts: Option<&FieldOptions>,
     within_bounds: Option<(RangeSetBlaze<u32>, RangeSetBlaze<u128>)>,
+    inline_queries: Option<Vec<QueryTarget>>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let accept_v4 = cli.accept_v4();
     let accept_v6 = cli.accept_v6();
+    let query_mode = inline_queries.is_some() || !cli.lookup.is_empty();
 
     // Number of input files that could not be read; in normal union mode they
     // are reported to stderr without aborting the remaining files.
@@ -3080,9 +3408,58 @@ fn run_aggregate(
         }
     }
 
-    // Output aggregated netblocks to stdout. Buffered: stdout is line-buffered
-    // by default, which would cost one write(2) syscall per emitted netblock.
+    // Output aggregated netblocks to stdout (or evaluate --contains / --lookup queries).
+    // Buffered: stdout is line-buffered by default, which would cost one write(2)
+    // syscall per emitted netblock.
     let mut stdout = io::BufWriter::with_capacity(IO_BUF_CAPACITY, io::stdout().lock());
+
+    if query_mode {
+        // In query mode, any unreadable input file must surface as an error
+        // (exit 2) rather than silently evaluating against a partial set.
+        if failed_files > 0 {
+            return Ok(ExitCode::from(EXIT_QUERY_ERROR));
+        }
+        let is_contains = inline_queries.is_some();
+        let queries = if let Some(q) = inline_queries {
+            q
+        } else {
+            let mut batch = Vec::new();
+            for path in &cli.lookup {
+                let file = std::fs::File::open(path).map_err(|e| format!("{}: {}", path, e))?;
+                let mut reader = io::BufReader::with_capacity(IO_BUF_CAPACITY, file);
+                let file_queries =
+                    read_lookup_queries(&mut reader, cli.ignore_invalid, accept_v4, accept_v6)
+                        .map_err(|e| format!("{}: {}", path, e))?;
+                batch.extend(file_queries);
+            }
+            batch
+        };
+
+        let (matched, total) = run_queries(
+            &queries,
+            &result_v4,
+            &result_v6,
+            cli.explain,
+            cli.quiet,
+            cli.json,
+            &mut stdout,
+        )?;
+        stdout.flush()?;
+
+        if cli.stats {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "Queries: {}  Matched: {}  Missed: {}",
+                total,
+                matched,
+                total - matched
+            );
+        }
+
+        let ok = if is_contains { matched == total } else { matched > 0 };
+        return Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(EXIT_QUERY_MISS) });
+    }
 
     if cli.json {
         // JSON: results4 / results6 arrays streamed directly, plus an optional

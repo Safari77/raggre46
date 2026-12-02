@@ -759,6 +759,117 @@ _RC=$?
 [ "${_RC}" -eq 2 ] || fail "--diff --xor-all should exit 2, got ${_RC}"
 
 # ---------------------------------------------------------------------------
+# --contains, --lookup, --explain, and -q/--quiet (Featureset 4)
+# ---------------------------------------------------------------------------
+
+for _f in test_lookup_set.txt test_lookup_queries.txt; do
+  if [ ! -f "${_f}" ]; then
+    echo "${_f} missing"
+    exit 1
+  fi
+done
+
+# --contains matches single IP and merged /23 CIDR (exit 0)
+run
+_RESULT=$(raggre -4 --contains 10.0.0.42 --contains 10.0.0.0/23 test_lookup_set.txt)
+_RC=$?
+_EXPECTED=$(printf '10.0.0.42\n10.0.0.0/23')
+[ "${_RC}" -eq 0 ] && [ "${_RESULT}" = "${_EXPECTED}" ] || fail "--contains all match: rc=${_RC} out='${_RESULT}'"
+
+# --contains exits 1 when any query misses (even if another matched)
+run
+_RESULT=$(raggre -4 --contains 10.0.0.42 --contains 10.0.0.0/22 test_lookup_set.txt)
+_RC=$?
+[ "${_RC}" -eq 1 ] && [ "${_RESULT}" = "10.0.0.42" ] || fail "--contains partial miss: rc=${_RC} out='${_RESULT}'"
+
+# --contains with -q/--quiet suppresses stdout
+run
+_RESULT=$(raggre -4 -q --contains 10.0.0.42 test_lookup_set.txt)
+_RC=$?
+[ "${_RC}" -eq 0 ] && [ -z "${_RESULT}" ] || fail "--contains -q match: rc=${_RC} out='${_RESULT}'"
+
+run
+_RESULT=$(raggre -4 --quiet --contains 172.16.0.1 test_lookup_set.txt)
+_RC=$?
+[ "${_RC}" -eq 1 ] && [ -z "${_RESULT}" ] || fail "--contains --quiet miss: rc=${_RC} out='${_RESULT}'"
+
+# --contains with --explain prints tab-separated match/miss and covering range or gap
+run
+_RESULT=$(raggre -4 --explain --contains 10.0.0.42 --contains 10.0.0.0/22 test_lookup_set.txt)
+_RC=$?
+echo "${_RESULT}" | grep -q $'^10.0.0.42\tmatch\t10.0.0.0-10.0.1.255$' || fail "--contains --explain match line: '${_RESULT}'"
+
+run
+echo "${_RESULT}" | grep -q $'^10.0.0.0/22\tmiss\t10.0.2.0-192.168.9.255$' || fail "--contains --explain miss gap line: '${_RESULT}'"
+
+# --contains with IPv6 and --invert composition
+run
+raggre -6 -q --contains 2001:db8:1::/48 test_lookup_set.txt || fail "--contains v6 should match"
+
+run
+raggre -4 -q --invert --contains 172.16.0.1 test_lookup_set.txt || fail "--invert --contains should match uncovered IP"
+
+# --lookup default (grep-like) emits only matching queries and exits 0 if >= 1 matches
+run
+_RESULT=$(raggre --lookup test_lookup_queries.txt test_lookup_set.txt)
+_RC=$?
+_EXPECTED=$(printf '10.0.0.42\n10.0.0.0/23\n192.168.10.1-192.168.10.20\n2001:db8:1::1')
+[ "${_RC}" -eq 0 ] && [ "${_RESULT}" = "${_EXPECTED}" ] || fail "--lookup mixed: rc=${_RC} out='${_RESULT}'"
+
+# --lookup exits 1 when nothing matches
+run
+_TMPQ="${_TMPDIR}/miss_queries.txt"
+printf '172.16.0.1\n172.16.0.2\n' > "${_TMPQ}"
+_RESULT=$(raggre -4 --lookup "${_TMPQ}" test_lookup_set.txt)
+_RC=$?
+[ "${_RC}" -eq 1 ] && [ -z "${_RESULT}" ] || fail "--lookup all miss: rc=${_RC} out='${_RESULT}'"
+
+# --lookup with --json and --stats
+run
+_RESULT=$(raggre -4 --lookup test_lookup_queries.txt --json test_lookup_set.txt)
+echo "${_RESULT}" | grep -q '"matched": 3' || fail "--lookup --json summary: '${_RESULT}'"
+
+run
+_STATS=$(raggre -4 --lookup test_lookup_queries.txt --stats test_lookup_set.txt 2>&1 >/dev/null)
+echo "${_STATS}" | grep -q 'Queries: 5  Matched: 3  Missed: 2' || fail "--lookup --stats: '${_STATS}'"
+
+# --lookup skips invalid UTF-8 lines cleanly
+run
+_TMPUTF="${_TMPDIR}/utf8_queries.txt"
+printf '10.0.0.42\n\xff\xfe\n172.16.0.1\n' > "${_TMPUTF}"
+_RESULT=$(raggre -4 --lookup "${_TMPUTF}" test_lookup_set.txt)
+[ "${_RESULT}" = "10.0.0.42" ] || fail "--lookup invalid utf8: got '${_RESULT}'"
+
+# Validation and error exit codes (must exit 2, never 1)
+run
+raggre -4 --contains not-an-ip test_lookup_set.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "invalid --contains should exit 2, got ${_RC}"
+
+run
+raggre -4 --lookup "${_TMPDIR}/no_such_query_file.txt" test_lookup_set.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "missing --lookup file should exit 2, got ${_RC}"
+
+run
+raggre -4 --contains 10.0.0.1 "${_TMPDIR}/no_such_input.txt" 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "missing input file in --contains mode should exit 2, got ${_RC}"
+
+run
+raggre -4 --contains 10.0.0.1 --lookup test_lookup_queries.txt test_lookup_set.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "--contains + --lookup should exit 2, got ${_RC}"
+
+run
+raggre -4 --explain test_lookup_set.txt 2>/dev/null && fail "--explain without query mode should fail"
+
+run
+raggre -4 --diff --contains 10.0.0.1 test_lookup_set.txt test_lookup_set.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "--diff --contains should exit 2, got ${_RC}"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 

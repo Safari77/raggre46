@@ -2623,3 +2623,144 @@ fn property_multiway_xor_identities() {
         assert_eq!(multiway_xor(vec![a, b, c.clone()]), multiway_xor(vec![ab, c]));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Featureset 4: --contains, --lookup, --explain, --quiet
+// ---------------------------------------------------------------------------
+
+#[test]
+fn eval_range_query_v4_and_v6_match_miss_and_partial() {
+    // Adjacent /24s merge into 10.0.0.0..=10.0.1.255, which fully covers 10.0.0.0/23.
+    let set4 = build_range_set(l4(&["10.0.0.0/24", "10.0.1.0/24"]));
+    let (s_host, e_host) = n4("10.0.0.42/32").to_range_endpoints();
+    assert_eq!(
+        eval_range_query(&set4, s_host, e_host),
+        QueryOutcome::Match(0x0a00_0000..=0x0a00_01ff)
+    );
+
+    let (s_23, e_23) = n4("10.0.0.0/23").to_range_endpoints();
+    assert_eq!(eval_range_query(&set4, s_23, e_23), QueryOutcome::Match(0x0a00_0000..=0x0a00_01ff));
+
+    // Partial coverage: 10.0.0.0/22 starts inside set4, then hits gap at 10.0.2.0..=255.255.255.255
+    let (s_22, e_22) = n4("10.0.0.0/22").to_range_endpoints();
+    assert_eq!(eval_range_query(&set4, s_22, e_22), QueryOutcome::Miss(0x0a00_0200..=u32::MAX));
+
+    // Complete miss inside leading gap
+    let (s_miss, e_miss) = n4("1.2.3.4/32").to_range_endpoints();
+    assert_eq!(eval_range_query(&set4, s_miss, e_miss), QueryOutcome::Miss(0..=0x09ff_ffff));
+
+    // IPv6 match & miss
+    let set6 = build_range_set(l6(&["2001:db8::/32"]));
+    let (s6, e6) = n6("2001:db8:1::/48").to_range_endpoints();
+    let (net6_s, net6_e) = n6("2001:db8::/32").to_range_endpoints();
+    assert_eq!(eval_range_query(&set6, s6, e6), QueryOutcome::Match(net6_s..=net6_e));
+
+    let (m6_s, m6_e) = n6("2001:db9::1/128").to_range_endpoints();
+    assert!(matches!(eval_range_query(&set6, m6_s, m6_e), QueryOutcome::Miss(_)));
+}
+
+#[test]
+fn read_lookup_queries_handles_bom_and_invalid_utf8() {
+    let mut data = Vec::new();
+    data.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    data.extend_from_slice(
+        b"10.0.0.1\n\xff\xfeinvalid\n  \njunk\n10.0.0.0-10.0.0.10\n2001:db8::1\n",
+    );
+    let mut reader = io::BufReader::new(&data[..]);
+    let queries = read_lookup_queries(&mut reader, false, true, true).unwrap();
+    assert_eq!(queries.len(), 3);
+    assert!(matches!(&queries[0], QueryTarget::V4 { raw, .. } if raw == "10.0.0.1"));
+    assert!(matches!(&queries[1], QueryTarget::V4 { raw, .. } if raw == "10.0.0.0-10.0.0.10"));
+    assert!(matches!(&queries[2], QueryTarget::V6 { raw, .. } if raw == "2001:db8::1"));
+}
+
+#[test]
+fn run_queries_formats_plain_explain_quiet_and_json() {
+    let set4 = build_range_set(l4(&["10.0.0.0/24"]));
+    let set6 = RangeSetBlaze::<u128>::new();
+    let queries =
+        parse_contains_specs(&["10.0.0.5".to_string(), "10.0.5.1".to_string()], false, true, true)
+            .unwrap();
+
+    // Default plain: grep-like matching queries only
+    let mut plain = Vec::new();
+    let (m, t) = run_queries(&queries, &set4, &set6, false, false, false, &mut plain).unwrap();
+    assert_eq!((m, t), (1, 2));
+    assert_eq!(String::from_utf8(plain).unwrap(), "10.0.0.5\n");
+
+    // --explain: tab-separated match/miss with covering range or gap
+    let mut explained = Vec::new();
+    run_queries(&queries, &set4, &set6, true, false, false, &mut explained).unwrap();
+    assert_eq!(
+        String::from_utf8(explained).unwrap(),
+        "10.0.0.5\tmatch\t10.0.0.0-10.0.0.255\n10.0.5.1\tmiss\t10.0.1.0-255.255.255.255\n"
+    );
+
+    // -q/--quiet: no stdout output
+    let mut quiet = Vec::new();
+    let (qm, qt) = run_queries(&queries, &set4, &set6, true, true, false, &mut quiet).unwrap();
+    assert_eq!((qm, qt), (1, 2));
+    assert!(quiet.is_empty());
+
+    // --json: structured objects and summary
+    let mut js = Vec::new();
+    run_queries(&queries, &set4, &set6, false, false, true, &mut js).unwrap();
+    let js_str = String::from_utf8(js).unwrap();
+    assert!(js_str.contains("\"matched\": true"));
+    assert!(js_str.contains("\"range\": \"10.0.0.0-10.0.0.255\""));
+    assert!(js_str.contains("\"gap\": \"10.0.1.0-255.255.255.255\""));
+    assert!(js_str.contains("\"total\": 2"));
+
+    // Propagates write errors
+    assert!(run_queries(&queries, &set4, &set6, false, false, false, &mut FailingWriter).is_err());
+}
+
+#[test]
+fn cli_parses_contains_lookup_explain_and_quiet() {
+    let c = Cli::try_parse_from([
+        "raggre",
+        "-4",
+        "--contains",
+        "10.0.0.1",
+        "--contains",
+        "10.0.0.0/24",
+        "--explain",
+        "-q",
+    ])
+    .unwrap();
+    assert_eq!(c.contains, ["10.0.0.1", "10.0.0.0/24"]);
+    assert!(c.explain);
+    assert!(c.quiet);
+
+    let l = Cli::try_parse_from(["raggre", "-4", "--lookup", "q.txt", "blocks.txt"]).unwrap();
+    assert_eq!(l.lookup, ["q.txt"]);
+}
+
+#[test]
+fn property_eval_range_query_matches_exact_containment() {
+    let mut rng = StdRng::seed_from_u64(0x1004_0900);
+    for _ in 0..1000 {
+        let blocks = rand_set_v4(&mut rng, 8);
+        let covered = covered_v4(&blocks);
+        let set = build_range_set(blocks);
+
+        // Query a random sub-range inside 10.0.0.0/24
+        let base = u32::from(Ipv4Addr::new(10, 0, 0, 0));
+        let a = base + rand_below(&mut rng, 256);
+        let b = base + rand_below(&mut rng, 256);
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+
+        let all_in = (start..=end).all(|ip| covered.contains(&ip));
+        match eval_range_query(&set, start, end) {
+            QueryOutcome::Match(span) => {
+                assert!(all_in);
+                assert!(*span.start() <= start && end <= *span.end());
+            }
+            QueryOutcome::Miss(gap) => {
+                assert!(!all_in);
+                // Every address in the reported gap must be absent from `set`
+                assert!(set.is_disjoint(&RangeSetBlaze::from_iter([gap])));
+            }
+        }
+    }
+}
