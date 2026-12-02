@@ -568,6 +568,108 @@ _RC=$?
 [ "${_RC}" -eq 2 ] || fail "--diff --within should exit 2, got ${_RC}"
 
 # ---------------------------------------------------------------------------
+# Repeatable --exclude/--intersect, --intersect-union, --intersect-all (Featureset 2)
+# ---------------------------------------------------------------------------
+
+for _f in test_multi_a.txt test_multi_b.txt test_multi_c.txt test_multi_filter.csv; do
+  if [ ! -f "${_f}" ]; then
+    echo "${_f} missing"
+    exit 1
+  fi
+done
+
+# Repeatable --exclude subtracts all excluded files
+run
+_RESULT=$(raggre -4 --within 10.0.0.0/22 --exclude test_multi_b.txt --exclude test_multi_c.txt test_multi_a.txt)
+[ "${_RESULT}" = "10.0.0.0/24" ] || fail "repeatable --exclude v4: got '${_RESULT}', expected '10.0.0.0/24'"
+
+run
+_RESULT=$(raggre -6 --within 2001:db8::/46 --exclude test_multi_b.txt --exclude test_multi_c.txt test_multi_a.txt)
+[ "${_RESULT}" = "2001:db8::/48" ] || fail "repeatable --exclude v6: got '${_RESULT}', expected '2001:db8::/48'"
+
+# Repeatable --intersect defaults to AND (main & F1 & F2)
+run
+_RESULT=$(raggre -4 --intersect test_multi_b.txt --intersect test_multi_c.txt test_multi_a.txt)
+_EXPECTED=$(printf '10.0.2.0/24\n192.168.1.0/25')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "repeatable --intersect AND v4: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre -6 --intersect test_multi_b.txt --intersect test_multi_c.txt test_multi_a.txt)
+[ "${_RESULT}" = "2001:db8:2::/48" ] || fail "repeatable --intersect AND v6: got '${_RESULT}'"
+
+# Repeatable --intersect with --intersect-union uses OR (main & (F1 | F2))
+run
+_RESULT=$(raggre -4 --intersect test_multi_b.txt --intersect test_multi_c.txt --intersect-union test_multi_a.txt)
+_EXPECTED=$(printf '10.0.1.0/24\n10.0.2.0/23\n192.168.1.0/24')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "repeatable --intersect-union v4: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre -6 --intersect test_multi_b.txt --intersect test_multi_c.txt --intersect-union test_multi_a.txt)
+_EXPECTED=$(printf '2001:db8:1::/48\n2001:db8:2::/47')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "repeatable --intersect-union v6: got '${_RESULT}'"
+
+# Repeatable --exclude-csv and --intersect-csv
+run
+_RESULT=$(raggre -4 --csv-field-name net --intersect test_multi_b.txt --intersect-csv test_multi_filter.csv test_multi_filter.csv)
+_EXPECTED=$(printf '10.0.2.0/24\n192.168.1.0/25')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--intersect + --intersect-csv AND: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre -4 --csv-field-name net --exclude-csv test_multi_filter.csv --exclude test_multi_c.txt test_multi_filter.csv)
+[ -z "${_RESULT}" ] || fail "--exclude-csv + --exclude should drop all entries, got '${_RESULT}'"
+
+# --intersect-all across 3 positional files (v4, v6, and mixed)
+run
+_RESULT=$(raggre -4 --intersect-all test_multi_a.txt test_multi_b.txt test_multi_c.txt)
+_EXPECTED=$(printf '10.0.2.0/24\n192.168.1.0/25')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--intersect-all v4: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre -6 --intersect-all test_multi_a.txt test_multi_b.txt test_multi_c.txt)
+[ "${_RESULT}" = "2001:db8:2::/48" ] || fail "--intersect-all v6: got '${_RESULT}'"
+
+run
+_RESULT=$(raggre --intersect-all test_multi_a.txt test_multi_b.txt test_multi_c.txt)
+_EXPECTED=$(printf '10.0.2.0/24\n192.168.1.0/25\n2001:db8:2::/48')
+[ "${_RESULT}" = "${_EXPECTED}" ] || fail "--intersect-all mixed: got '${_RESULT}'"
+
+# --intersect-all composes with --within, --exclude, and --stats
+run
+_RESULT=$(raggre -4 --intersect-all --within 10.0.0.0/8 test_multi_a.txt test_multi_b.txt test_multi_c.txt)
+[ "${_RESULT}" = "10.0.2.0/24" ] || fail "--intersect-all + --within: got '${_RESULT}'"
+
+run
+_TMPE="${_TMPDIR}/multi_excl.txt"
+echo "192.168.0.0/16" > "${_TMPE}"
+_RESULT=$(raggre -4 --intersect-all --exclude "${_TMPE}" test_multi_a.txt test_multi_b.txt test_multi_c.txt)
+[ "${_RESULT}" = "10.0.2.0/24" ] || fail "--intersect-all + --exclude: got '${_RESULT}'"
+
+run
+_STATS=$(raggre -4 --intersect-all --stats test_multi_a.txt test_multi_b.txt test_multi_c.txt 2>&1 >/dev/null)
+echo "${_STATS}" | grep -q 'IPv4: 7 -> 2 aggregated' || fail "--intersect-all --stats: got '${_STATS}'"
+
+# --intersect-all with a missing file must fail rather than widening the intersection
+run
+raggre -4 --intersect-all test_multi_a.txt "${_TMPDIR}/does-not-exist.txt" 2>/dev/null && fail "--intersect-all with missing file should fail"
+
+# Validation errors for --intersect-union and --intersect-all
+run
+raggre -4 --intersect-union test_multi_a.txt 2>/dev/null && fail "--intersect-union without --intersect should fail"
+
+run
+raggre -4 --intersect-all test_multi_a.txt 2>/dev/null && fail "--intersect-all with 1 file should fail"
+
+run
+raggre -4 --diff --intersect-all test_multi_a.txt test_multi_b.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "--diff --intersect-all should exit 2, got ${_RC}"
+
+run
+raggre -4 --diff --intersect-union --intersect test_multi_c.txt test_multi_a.txt test_multi_b.txt 2>/dev/null
+_RC=$?
+[ "${_RC}" -eq 2 ] || fail "--diff --intersect-union should exit 2, got ${_RC}"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 

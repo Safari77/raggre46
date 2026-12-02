@@ -1,5 +1,7 @@
 use clap::Parser;
-use range_set_blaze::{CheckSortedDisjoint, Integer, RangeOnce, RangeSetBlaze, UIntPlusOne};
+use range_set_blaze::{
+    CheckSortedDisjoint, Integer, MultiwayRangeSetBlaze, RangeOnce, RangeSetBlaze, UIntPlusOne,
+};
 use std::error::Error;
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
@@ -95,31 +97,44 @@ struct Cli {
     #[arg(short = 'm', long = "max-length", value_name = "N")]
     max_length: Option<u8>,
 
-    /// Subtract netblocks listed in FILE from the result. The file is always
-    /// parsed in plain line mode and accepts every supported input format on
-    /// any line — CIDR prefix, bare address, start-end range, or
-    /// network/netmask — regardless of --input-range/--input-netmask,
+    /// Subtract netblocks listed in FILE from the result (repeatable). Each
+    /// file is always parsed in plain line mode and accepts every supported
+    /// input format on any line — CIDR prefix, bare address, start-end range,
+    /// or network/netmask — regardless of --input-range/--input-netmask,
     /// --csv-* and --delimiter/--fields.
     #[arg(long, value_name = "FILE")]
-    exclude: Option<String>,
+    exclude: Vec<String>,
 
     /// Like --exclude, but FILE is parsed as CSV using the active
-    /// --csv-field-number/--csv-field-name options (one of them is required)
+    /// --csv-field-number/--csv-field-name options (repeatable; one of the CSV
+    /// field options is required).
     #[arg(long, value_name = "FILE")]
-    exclude_csv: Option<String>,
+    exclude_csv: Vec<String>,
 
-    /// Keep only netblocks that overlap with those in FILE. The file is always
-    /// parsed in plain line mode and accepts every supported input format on
-    /// any line — CIDR prefix, bare address, start-end range, or
-    /// network/netmask — regardless of --input-range/--input-netmask,
-    /// --csv-* and --delimiter/--fields.
+    /// Keep only netblocks that overlap with those in FILE (repeatable). When
+    /// repeated, each file narrows the result sequentially (AND: `main & F1 & F2`);
+    /// add --intersect-union to merge filter files by union (OR: `main & (F1 | F2)`).
+    /// Always parsed in plain line mode accepting every supported input format.
     #[arg(long, value_name = "FILE")]
-    intersect: Option<String>,
+    intersect: Vec<String>,
 
     /// Like --intersect, but FILE is parsed as CSV using the active
-    /// --csv-field-number/--csv-field-name options (one of them is required)
+    /// --csv-field-number/--csv-field-name options (repeatable; one of the CSV
+    /// field options is required).
     #[arg(long, value_name = "FILE")]
-    intersect_csv: Option<String>,
+    intersect_csv: Vec<String>,
+
+    /// Combine multiple --intersect / --intersect-csv files by union (OR:
+    /// `main & (F1 | F2 | ...)`) instead of intersecting sequentially (AND).
+    /// Requires at least one --intersect or --intersect-csv option.
+    #[arg(long)]
+    intersect_union: bool,
+
+    /// Compute the multiway intersection across all positional input files
+    /// (`file1 & file2 & ...`) instead of their union. Requires at least two
+    /// input files. Cannot be combined with --diff/--diff-aggregated.
+    #[arg(long)]
+    intersect_all: bool,
 
     /// Output the complement of the aggregated result (all addresses not in the
     /// result). With --within, computes `within \ result` instead of inverting
@@ -1296,6 +1311,17 @@ fn intersect_range_sets<T: Integer>(a: RangeSetBlaze<T>, b: RangeSetBlaze<T>) ->
     RangeSetBlaze::from_sorted_disjoint(a.into_ranges() & b.into_ranges())
 }
 
+/// Compute the multiway intersection of zero or more `RangeSetBlaze` sets in a
+/// single pass. Returns an empty set if `sets` is empty or contains any empty set
+/// (whereas `MultiwayRangeSetBlaze::intersection` returns the universal set on an
+/// empty iterator).
+fn multiway_intersect<T: Integer>(sets: Vec<RangeSetBlaze<T>>) -> RangeSetBlaze<T> {
+    if sets.is_empty() || sets.iter().any(RangeSetBlaze::is_empty) {
+        return RangeSetBlaze::new();
+    }
+    sets.intersection()
+}
+
 /// Return the complement of `set` over the full integer domain
 /// (`T::min_value()..=T::max_value()`).
 fn invert_range_set<T: Integer>(set: RangeSetBlaze<T>) -> RangeSetBlaze<T> {
@@ -2305,24 +2331,56 @@ fn read_input_file(
     }
 }
 
-/// Read an auxiliary netblock set for --exclude/--intersect (and their --*-csv
-/// variants) and return it aggregated per address family.
+/// Read a single plain or CSV auxiliary file (always using `InputFormat::Any`
+/// and never applying `--max-length`) into per-family `RangeSetBlaze` sets.
+fn read_single_aux_set(
+    cli: &Cli,
+    path: &str,
+    is_csv: bool,
+    csv_opts: Option<&CsvOptions>,
+) -> Result<(RangeSetBlaze<u32>, RangeSetBlaze<u128>), Box<dyn Error>> {
+    let parsed = if is_csv {
+        let copts = csv_opts.ok_or("--exclude-csv/--intersect-csv requires CSV options")?;
+        read_netblocks_csv_from_file(
+            path,
+            copts,
+            InputFormat::Any,
+            cli.ignore_invalid,
+            cli.accept_v4(),
+            cli.accept_v6(),
+            cli.flexible_csv,
+        )?
+    } else {
+        read_netblocks_from_file(
+            path,
+            InputFormat::Any,
+            cli.ignore_invalid,
+            cli.accept_v4(),
+            cli.accept_v6(),
+            None,
+        )?
+    };
+    Ok((build_range_set(parsed.v4), build_range_set(parsed.v6)))
+}
+
+/// Read one or more auxiliary files for `--exclude` / `--intersect` (and their
+/// `--*-csv` variants) and return their combined union per address family.
 ///
 /// Auxiliary files always use `InputFormat::Any`, so every supported format is
-/// accepted on any line no matter how the main input is parsed. --max-length is
-/// deliberately not applied here: truncating a prefix widens the block it
-/// describes, which would silently exclude (or keep) far more than the file asks
-/// for.
-fn read_aux_set(
+/// accepted on any line no matter how the main input is parsed. `--max-length`
+/// is deliberately not applied here: truncating a prefix widens the block it
+/// describes, which would silently exclude (or keep) far more than the file
+/// asks for.
+fn read_aux_union(
     cli: &Cli,
-    plain_path: Option<&String>,
-    csv_path: Option<&String>,
+    plain_paths: &[String],
+    csv_paths: &[String],
     csv_opts: Option<&CsvOptions>,
 ) -> Result<(RangeSetBlaze<u32>, RangeSetBlaze<u128>), Box<dyn Error>> {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
 
-    if let Some(path) = plain_path {
+    for path in plain_paths {
         let parsed = read_netblocks_from_file(
             path,
             InputFormat::Any,
@@ -2335,21 +2393,21 @@ fn read_aux_set(
         v6.extend(parsed.v6);
     }
 
-    if let Some(path) = csv_path {
-        // Validated earlier: CSV options are present when --exclude-csv or
-        // --intersect-csv is given
+    if !csv_paths.is_empty() {
         let copts = csv_opts.ok_or("--exclude-csv/--intersect-csv requires CSV options")?;
-        let parsed = read_netblocks_csv_from_file(
-            path,
-            copts,
-            InputFormat::Any,
-            cli.ignore_invalid,
-            cli.accept_v4(),
-            cli.accept_v6(),
-            cli.flexible_csv,
-        )?;
-        v4.extend(parsed.v4);
-        v6.extend(parsed.v6);
+        for path in csv_paths {
+            let parsed = read_netblocks_csv_from_file(
+                path,
+                copts,
+                InputFormat::Any,
+                cli.ignore_invalid,
+                cli.accept_v4(),
+                cli.accept_v6(),
+                cli.flexible_csv,
+            )?;
+            v4.extend(parsed.v4);
+            v6.extend(parsed.v6);
+        }
     }
 
     Ok((build_range_set(v4), build_range_set(v6)))
@@ -2388,16 +2446,24 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
 
     // Validate flag combinations
     if diff_mode
-        && (cli.exclude.is_some()
-            || cli.exclude_csv.is_some()
-            || cli.intersect.is_some()
-            || cli.intersect_csv.is_some())
+        && (!cli.exclude.is_empty()
+            || !cli.exclude_csv.is_empty()
+            || !cli.intersect.is_empty()
+            || !cli.intersect_csv.is_empty()
+            || cli.intersect_union
+            || cli.intersect_all)
     {
         return Ok(fail(
             err_code,
             "--diff/--diff-aggregated cannot be combined with \
-             --exclude/--exclude-csv/--intersect/--intersect-csv",
+             --exclude/--exclude-csv/--intersect/--intersect-csv/--intersect-union/--intersect-all",
         ));
+    }
+    if cli.intersect_union && cli.intersect.is_empty() && cli.intersect_csv.is_empty() {
+        return Ok(fail(err_code, "--intersect-union requires --intersect or --intersect-csv"));
+    }
+    if cli.intersect_all && cli.input.len() < 2 {
+        return Ok(fail(err_code, "--intersect-all requires at least two input files"));
     }
     if cli.invert && cli.gaps {
         return Ok(fail(err_code, "--invert and --gaps cannot be used together"));
@@ -2465,7 +2531,7 @@ fn run() -> Result<ExitCode, Box<dyn Error>> {
     }
 
     // Validate --exclude-csv/--intersect-csv require CSV mode
-    if (cli.exclude_csv.is_some() || cli.intersect_csv.is_some()) && !has_csv {
+    if (!cli.exclude_csv.is_empty() || !cli.intersect_csv.is_empty()) && !has_csv {
         return Ok(fail(
             err_code,
             "--exclude-csv/--intersect-csv require --csv-field-number or --csv-field-name",
@@ -2704,69 +2770,122 @@ fn run_aggregate(
     let accept_v4 = cli.accept_v4();
     let accept_v6 = cli.accept_v6();
 
-    // Number of input files that could not be read; they are reported to
-    // stderr but do not abort processing of the remaining files
+    // Number of input files that could not be read; in normal union mode they
+    // are reported to stderr without aborting the remaining files.
     let mut failed_files = 0usize;
 
-    // Read all input files (or stdin when none are given) and merge them
-    let mut parsed = if cli.input.is_empty() {
-        if let Some(copts) = csv_opts {
-            read_netblocks_csv(
-                Box::new(io::stdin()),
-                copts,
-                in_fmt,
-                cli.ignore_invalid,
-                accept_v4,
-                accept_v6,
-                cli.flexible_csv,
-            )?
-        } else {
-            let stdin = io::stdin();
-            let mut reader = io::BufReader::with_capacity(IO_BUF_CAPACITY, stdin.lock());
-            read_netblocks(
-                &mut reader,
-                in_fmt,
-                cli.ignore_invalid,
-                accept_v4,
-                accept_v6,
-                field_opts,
-            )?
-        }
-    } else {
-        let mut acc = ParseResult::new();
+    let (
+        total_lines,
+        invalid_lines,
+        utf8_invalid_lines,
+        v4_before,
+        v6_before,
+        mut result_v4,
+        mut result_v6,
+    ) = if cli.intersect_all {
+        // Multiway intersection across all positional input files. Any unreadable
+        // file aborts immediately so we never silently widen the intersection.
+        let mut sets_v4 = Vec::with_capacity(cli.input.len());
+        let mut sets_v6 = Vec::with_capacity(cli.input.len());
+        let mut total_lines = 0usize;
+        let mut invalid_lines = 0usize;
+        let mut utf8_invalid_lines = 0usize;
+        let mut v4_before = 0usize;
+        let mut v6_before = 0usize;
+
         for path in &cli.input {
-            match read_input_file(cli, path, in_fmt, csv_opts, field_opts) {
-                Ok(parsed) => acc.merge(parsed),
-                // Report the failing file but keep processing the rest
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    failed_files += 1;
-                }
+            let mut file_parsed = read_input_file(cli, path, in_fmt, csv_opts, field_opts)?;
+            if let Some(max_len) = cli.max_length {
+                apply_max_length_v4(&mut file_parsed.v4, max_len);
+                apply_max_length_v6(&mut file_parsed.v6, max_len);
+            }
+            total_lines += file_parsed.total_lines;
+            invalid_lines += file_parsed.invalid_lines;
+            utf8_invalid_lines += file_parsed.utf8_invalid_lines;
+            v4_before += file_parsed.v4.len();
+            v6_before += file_parsed.v6.len();
+            if accept_v4 {
+                sets_v4.push(build_range_set(file_parsed.v4));
+            }
+            if accept_v6 {
+                sets_v6.push(build_range_set(file_parsed.v6));
             }
         }
-        acc
+
+        (
+            total_lines,
+            invalid_lines,
+            utf8_invalid_lines,
+            v4_before,
+            v6_before,
+            multiway_intersect(sets_v4),
+            multiway_intersect(sets_v6),
+        )
+    } else {
+        // Read all input files (or stdin when none are given) and union them.
+        let mut parsed = if cli.input.is_empty() {
+            if let Some(copts) = csv_opts {
+                read_netblocks_csv(
+                    Box::new(io::stdin()),
+                    copts,
+                    in_fmt,
+                    cli.ignore_invalid,
+                    accept_v4,
+                    accept_v6,
+                    cli.flexible_csv,
+                )?
+            } else {
+                let stdin = io::stdin();
+                let mut reader = io::BufReader::with_capacity(IO_BUF_CAPACITY, stdin.lock());
+                read_netblocks(
+                    &mut reader,
+                    in_fmt,
+                    cli.ignore_invalid,
+                    accept_v4,
+                    accept_v6,
+                    field_opts,
+                )?
+            }
+        } else {
+            let mut acc = ParseResult::new();
+            for path in &cli.input {
+                match read_input_file(cli, path, in_fmt, csv_opts, field_opts) {
+                    Ok(parsed) => acc.merge(parsed),
+                    // Report the failing file but keep processing the rest
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        failed_files += 1;
+                    }
+                }
+            }
+            acc
+        };
+
+        // Apply --max-length clamping if requested. This is done here, on the main
+        // input only, so it can never widen an --exclude/--intersect set.
+        if let Some(max_len) = cli.max_length {
+            apply_max_length_v4(&mut parsed.v4, max_len);
+            apply_max_length_v6(&mut parsed.v6, max_len);
+        }
+
+        let v4_before = parsed.v4.len();
+        let v6_before = parsed.v6.len();
+
+        (
+            parsed.total_lines,
+            parsed.invalid_lines,
+            parsed.utf8_invalid_lines,
+            v4_before,
+            v6_before,
+            build_range_set(parsed.v4),
+            build_range_set(parsed.v6),
+        )
     };
 
-    // Apply --max-length clamping if requested. This is done here, on the main
-    // input only, so it can never widen an --exclude/--intersect set.
-    if let Some(max_len) = cli.max_length {
-        apply_max_length_v4(&mut parsed.v4, max_len);
-        apply_max_length_v6(&mut parsed.v6, max_len);
-    }
-
-    let v4_before = parsed.v4.len();
-    let v6_before = parsed.v6.len();
-
-    let mut result_v4 = build_range_set(parsed.v4);
-    let mut result_v6 = build_range_set(parsed.v6);
-
-    // Apply --exclude / --exclude-csv if specified.
-    // --exclude is always parsed in plain line mode accepting any supported
-    // format; --exclude-csv uses the active --csv-field-number/--csv-field-name
-    // options to pick the column and then parses it the same way.
-    if cli.exclude.is_some() || cli.exclude_csv.is_some() {
-        let (excl_v4, excl_v6) =
-            read_aux_set(cli, cli.exclude.as_ref(), cli.exclude_csv.as_ref(), csv_opts)?;
+    // Apply --exclude / --exclude-csv if specified (repeatable; all excluded
+    // files are unioned and subtracted in one pass).
+    if !cli.exclude.is_empty() || !cli.exclude_csv.is_empty() {
+        let (excl_v4, excl_v6) = read_aux_union(cli, &cli.exclude, &cli.exclude_csv, csv_opts)?;
 
         if accept_v4 {
             result_v4 = subtract_range_sets(result_v4, excl_v4);
@@ -2776,28 +2895,69 @@ fn run_aggregate(
         }
     }
 
-    // Apply --intersect / --intersect-csv if specified.
-    // --intersect is always parsed in plain line mode accepting any supported
-    // format; --intersect-csv uses the active
-    // --csv-field-number/--csv-field-name options.
-    if cli.intersect.is_some() || cli.intersect_csv.is_some() {
-        let (isect_v4, isect_v6) =
-            read_aux_set(cli, cli.intersect.as_ref(), cli.intersect_csv.as_ref(), csv_opts)?;
+    // Apply --intersect / --intersect-csv if specified. By default each filter
+    // file narrows the result sequentially (AND); with --intersect-union all
+    // filter files are unioned first (OR).
+    if !cli.intersect.is_empty() || !cli.intersect_csv.is_empty() {
+        if cli.intersect_union {
+            let (isect_v4, isect_v6) =
+                read_aux_union(cli, &cli.intersect, &cli.intersect_csv, csv_opts)?;
 
-        // An empty intersect set removes everything, which is easy to cause by
-        // pointing at the wrong file, so say so instead of printing nothing.
-        if accept_v4 && isect_v4.is_empty() && !result_v4.is_empty() {
-            eprintln!("warning: no IPv4 netblocks read for --intersect; dropping all IPv4 results");
-        }
-        if accept_v6 && isect_v6.is_empty() && !result_v6.is_empty() {
-            eprintln!("warning: no IPv6 netblocks read for --intersect; dropping all IPv6 results");
-        }
+            if accept_v4 && isect_v4.is_empty() && !result_v4.is_empty() {
+                eprintln!(
+                    "warning: no IPv4 netblocks read for --intersect; dropping all IPv4 results"
+                );
+            }
+            if accept_v6 && isect_v6.is_empty() && !result_v6.is_empty() {
+                eprintln!(
+                    "warning: no IPv6 netblocks read for --intersect; dropping all IPv6 results"
+                );
+            }
 
-        if accept_v4 {
-            result_v4 = intersect_range_sets(result_v4, isect_v4);
-        }
-        if accept_v6 {
-            result_v6 = intersect_range_sets(result_v6, isect_v6);
+            if accept_v4 {
+                result_v4 = intersect_range_sets(result_v4, isect_v4);
+            }
+            if accept_v6 {
+                result_v6 = intersect_range_sets(result_v6, isect_v6);
+            }
+        } else {
+            let filter_sources = cli
+                .intersect
+                .iter()
+                .map(|p| (p.as_str(), false))
+                .chain(cli.intersect_csv.iter().map(|p| (p.as_str(), true)));
+
+            let mut sets_v4 = vec![result_v4];
+            let mut sets_v6 = vec![result_v6];
+            let mut warned_v4 = false;
+            let mut warned_v6 = false;
+            let main_had_v4 = sets_v4.first().is_some_and(|s| !s.is_empty());
+            let main_had_v6 = sets_v6.first().is_some_and(|s| !s.is_empty());
+
+            for (path, is_csv) in filter_sources {
+                let (isect_v4, isect_v6) = read_single_aux_set(cli, path, is_csv, csv_opts)?;
+                if accept_v4 && isect_v4.is_empty() && main_had_v4 && !warned_v4 {
+                    eprintln!(
+                        "warning: no IPv4 netblocks read for --intersect; dropping all IPv4 results"
+                    );
+                    warned_v4 = true;
+                }
+                if accept_v6 && isect_v6.is_empty() && main_had_v6 && !warned_v6 {
+                    eprintln!(
+                        "warning: no IPv6 netblocks read for --intersect; dropping all IPv6 results"
+                    );
+                    warned_v6 = true;
+                }
+                if accept_v4 {
+                    sets_v4.push(isect_v4);
+                }
+                if accept_v6 {
+                    sets_v6.push(isect_v6);
+                }
+            }
+
+            result_v4 = if accept_v4 { multiway_intersect(sets_v4) } else { RangeSetBlaze::new() };
+            result_v6 = if accept_v6 { multiway_intersect(sets_v6) } else { RangeSetBlaze::new() };
         }
     }
 
@@ -2865,9 +3025,9 @@ fn run_aggregate(
 
         if cli.stats {
             let mut stats_inner = vec![
-                json_num_member("lines", parsed.total_lines as u64, 2),
-                json_num_member("invalid", parsed.invalid_lines as u64, 2),
-                json_num_member("utf8_errors", parsed.utf8_invalid_lines as u64, 2),
+                json_num_member("lines", total_lines as u64, 2),
+                json_num_member("invalid", invalid_lines as u64, 2),
+                json_num_member("utf8_errors", utf8_invalid_lines as u64, 2),
             ];
             if accept_v4 {
                 stats_inner.push(json_family_stats(
@@ -2913,7 +3073,7 @@ fn run_aggregate(
         let _ = writeln!(
             stderr,
             "Lines: {}  Invalid: {}  UTF-8 errors: {}",
-            parsed.total_lines, parsed.invalid_lines, parsed.utf8_invalid_lines
+            total_lines, invalid_lines, utf8_invalid_lines
         );
         if accept_v4 {
             let _ = writeln!(

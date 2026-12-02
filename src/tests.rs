@@ -2464,3 +2464,75 @@ fn property_invert_is_involution_and_gaps_partition_span() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Featureset 2: repeatable --exclude/--intersect, --intersect-union, --intersect-all
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multiway_intersect_v4_and_v6() {
+    assert!(multiway_intersect::<u32>(Vec::new()).is_empty());
+
+    let a = build_range_set(l4(&["10.0.0.0/22"]));
+    let b = build_range_set(l4(&["10.0.1.0/24", "10.0.2.0/24", "192.168.0.0/24"]));
+    let c = build_range_set(l4(&["10.0.2.0/23"]));
+    let common = multiway_intersect(vec![a.clone(), b.clone(), c]);
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV4>(common.into_ranges())),
+        ["10.0.2.0/24"]
+    );
+
+    // Any empty input short-circuits to empty
+    assert!(multiway_intersect(vec![a, RangeSetBlaze::new(), b]).is_empty());
+
+    // IPv6 3-way intersection
+    let v6_a = build_range_set(l6(&["2001:db8::/32"]));
+    let v6_b = build_range_set(l6(&["2001:db8:1::/48", "2001:db8:2::/48"]));
+    let v6_c = build_range_set(l6(&["2001:db8:2::/47"]));
+    let common6 = multiway_intersect(vec![v6_a, v6_b, v6_c]);
+    assert_eq!(
+        strs(&sorted_ranges_to_netblocks::<NetblockV6>(common6.into_ranges())),
+        ["2001:db8:2::/48"]
+    );
+}
+
+#[test]
+fn cli_parses_repeatable_filters_and_intersect_modes() {
+    let c = Cli::try_parse_from([
+        "raggre",
+        "-4",
+        "--exclude",
+        "e1.txt",
+        "--exclude",
+        "e2.txt",
+        "--intersect",
+        "i1.txt",
+        "--intersect",
+        "i2.txt",
+        "--intersect-union",
+        "main.txt",
+    ])
+    .unwrap();
+    assert_eq!(c.exclude, ["e1.txt", "e2.txt"]);
+    assert_eq!(c.intersect, ["i1.txt", "i2.txt"]);
+    assert!(c.intersect_union);
+    assert!(!c.intersect_all);
+
+    let all = Cli::try_parse_from(["raggre", "-4", "--intersect-all", "a.txt", "b.txt", "c.txt"])
+        .unwrap();
+    assert!(all.intersect_all);
+    assert_eq!(all.input, ["a.txt", "b.txt", "c.txt"]);
+}
+
+#[test]
+fn property_multiway_intersect_matches_pairwise_intersection() {
+    let mut rng = StdRng::seed_from_u64(0x147E_A110);
+    for _ in 0..1000 {
+        let a = build_range_set(rand_set_v4(&mut rng, 6));
+        let b = build_range_set(rand_set_v4(&mut rng, 6));
+        let c = build_range_set(rand_set_v4(&mut rng, 6));
+        let expected = intersect_range_sets(intersect_range_sets(a.clone(), b.clone()), c.clone());
+        let actual = multiway_intersect(vec![a, b, c]);
+        assert_eq!(actual, expected);
+    }
+}
